@@ -1,0 +1,130 @@
+{
+  "spec_version": "v2.1-production",
+  "channel": {
+    "brand_name": "Wait, What? Physics",
+    "slug": "waitwhatphysics",
+    "niche_key": "physics",
+    "niche_aliases": [
+      "waitwhat",
+      "waitwhatphysics"
+    ],
+    "instagram_handle": "@waitwhatphysics",
+    "youtube_handle": "@waitwhatphysics8",
+    "youtube_url": "https://www.youtube.com/@waitwhatphysics8"
+  },
+  "video_rules": {
+    "width": 1080,
+    "height": 1920,
+    "aspect_ratio": "9:16",
+    "fps": 30,
+    "duration_min_s": 28.0,
+    "duration_max_s": 38.0,
+    "default_duration_s": 32.0,
+    "codec": "h264",
+    "profile": "high",
+    "level": "4.1",
+    "pix_fmt": "yuv420p",
+    "color_space": "bt709",
+    "faststart": true
+  },
+  "visual_style": {
+    "backdrop": "deep_space_cosmic_parallax",
+    "assets": {
+      "cosmic_nebula_far": "assets/cosmic_nebula_far.jpg",
+      "cosmic_dust_mid": "assets/cosmic_dust_mid.jpg"
+    },
+    "parallax_factors": {
+      "nebula_far": 0.18,
+      "dust_mid_screen": 0.42,
+      "starfield_3d": [
+        0.65,
+        1.35
+      ],
+      "hero_rig": 1.0
+    },
+    "camera_choreography": {
+      "perspective_focal": 1080,
+      "dynamic_tracking": true,
+      "push_ins_and_whip_pans": true,
+      "tilt_roll_banking": true,
+      "directional_motion_blur": true,
+      "shallow_dof_blur": true,
+      "hit_stops": "3-4 frame impact freeze + micro-shake + bloom flash + subtle chromatic split glint"
+    },
+    "callouts": {
+      "style": "borderless_floating_editorial",
+      "pill_boxes_allowed": false,
+      "four_sided_card_borders_allowed": false,
+      "elements": [
+        "glowing_anchor_dot",
+        "leader_hairline_1.4px",
+        "fading_divider_rule",
+        "invisible_radial_feather_scrim"
+      ]
+    },
+    "typography": {
+      "primary_font": "Bahnschrift SemiCondensed",
+      "fallback_stack": "'Bahnschrift SemiCondensed', 'Bahnschrift', 'Segoe UI', sans-serif",
+      "case_style": "mixed_case_refined_tracking",
+      "word_by_word_highlight": true,
+      "numeric_style": "lining_numerals_on_hairlines"
+    },
+    "palette": {
+      "bg": "#060912",
+      "chalk": "#F6F7FB",
+      "chalk_soft": "#C2D0E2",
+      "cyan": "#38E8FF",
+      "coral": "#FF6B4A",
+      "yellow": "#FFD447",
+      "slate": "#A6B8CE"
+    },
+    "safe_zone": {
+      "x_min": 68,
+      "x_max": 918,
+      "y_min": 165,
+      "y_max": 1540
+    },
+    "qa_locks": {
+      "max_label_overlaps": 0,
+      "max_safezone_violations": 0,
+      "require_closing_curiosity_question": true,
+      "require_handle_tag": "@waitwhatphysics"
+    }
+  },
+  "audio_style": {
+    "generator": "audio/generate_cosmic_score.py",
+    "style_direction": "original_copyright_safe_interstellar_organ_sawbrass_moody_phonk_ambient",
+    "forbidden": [
+      "copyrighted_samples",
+      "chiptune",
+      "arcade_plucks",
+      "marimba",
+      "slow_dead_intro"
+    ],
+    "sample_rate": 48000,
+    "channels": 2,
+    "aac_bitrate": "256k",
+    "bpm_range": [
+      76,
+      86
+    ],
+    "loudness_lufs_target": [
+      -13.8,
+      -12.5
+    ],
+    "true_peak_ceiling_dbtp": -0.8,
+    "lr_correlation_min": 0.4,
+    "mono_fold_hz": 220,
+    "hpf_hz": 32,
+    "pre_reveal_vacuum_drop_s": 0.12
+  },
+  "supported_engines": [
+    "spring_paradox_3d",
+    "brachistochrone_3d",
+    "falling_slinky_3d",
+    "galilean_cannon_3d",
+    "pendulum_resonance_3d",
+    "orbit_faster_3d",
+    "taut_rope_3d"
+  ]
+}

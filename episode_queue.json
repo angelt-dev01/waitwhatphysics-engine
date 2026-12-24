@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "style_spec": "style_spec_v2_1.json",
+  "episodes": [
+    {
+      "episode_id": "ep01_cut_the_string_v2_1",
+      "title": "I cut one string and the weight went UP",
+      "topic": "Braess's Spring Paradox",
+      "engine": "spring_paradox_3d",
+      "spec_path": "episodes/ep01_cut_the_string/episode_spec.json",
+      "prerendered_mp4": "",
+      "status": "ready",
+      "source": "sample_demo"
+    }
+  ]
+}

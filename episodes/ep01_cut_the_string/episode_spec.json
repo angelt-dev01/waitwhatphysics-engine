@@ -1,0 +1,248 @@
+{
+  "meta": {
+    "id": "ep01_cut_the_string_v2_1",
+    "version": "v2.1",
+    "series": "WaitWhatPhysics",
+    "handle": "@waitwhatphysics",
+    "yt_handle": "@waitwhatphysics8",
+    "title": "I cut one string and the weight went UP",
+    "topic": "Braess's Spring Paradox",
+    "duration_s": 32.0,
+    "fps": 30,
+    "width": 1080,
+    "height": 1920,
+    "bpm": 80.0
+  },
+  "safe_zone": {
+    "x_min": 68,
+    "x_max": 918,
+    "y_min": 165,
+    "y_max": 1540
+  },
+  "assets": {
+    "cosmic_nebula_far": "../../assets/cosmic_nebula_far.jpg",
+    "cosmic_dust_mid": "../../assets/cosmic_dust_mid.jpg"
+  },
+  "palette": {
+    "bg": "#060912",
+    "bg_elevated": "#0D1526",
+    "grid_dot": "rgba(143, 180, 214, 0.24)",
+    "grid_line": "rgba(116, 152, 192, 0.085)",
+    "chalk": "#F6F7FB",
+    "chalk_soft": "#C2D0E2",
+    "cyan": "#38E8FF",
+    "coral": "#FF6B4A",
+    "yellow": "#FFD447",
+    "slate": "#A6B8CE",
+    "slate_dim": "#4B5D75"
+  },
+  "fonts": {
+    "editorial": "'Bahnschrift SemiCondensed', 'Bahnschrift', 'Segoe UI', sans-serif",
+    "sans": "'Bahnschrift', 'Segoe UI', 'Helvetica Neue', Arial, sans-serif",
+    "mono": "'Bahnschrift SemiCondensed', 'Bahnschrift', sans-serif"
+  },
+  "engine": "spring_paradox_3d",
+  "physics": {
+    "mass_kg": 1.0,
+    "gravity_m_s2": 10.0,
+    "spring_k_n_m": 10.0,
+    "rest_len_m": 0.4,
+    "cut_len_m": 0.1,
+    "safety_len_m": 1.75
+  },
+  "rig_layout": {
+    "center_x": 516,
+    "ui_center_x": 493,
+    "ceiling_y": 446,
+    "scale_px_per_m": 298,
+    "lane_half_px": 134,
+    "ruler_x": 166,
+    "mass_w": 144,
+    "mass_h": 78
+  },
+  "copy": {
+    "hook_line1": "Cut one string...",
+    "hook_line2": "and it jumps up.",
+    "hook_callout": "Watch this node",
+    "setup_eyebrow": "The Setup",
+    "setup_line2": "Two springs. Two slack cords.",
+    "setup_bottom": "k = 10 N/m each  ·  Weight = 10 N",
+    "setup_cut_callout": "Cut here",
+    "setup_slack_callout": "Slack  1.75 m",
+    "xray_eyebrow": "X-Ray Forces",
+    "xray_line2": "Full 10 N in both springs",
+    "xray_bottom": "Series  ·  Both carry full weight",
+    "cut_eyebrow": "Snip! Parallel Mode",
+    "cut_line2": "Half the force. Higher lift.",
+    "cut_bottom": "5 N + 5 N = 10 N  ·  Stretch halved",
+    "proof_eyebrow": "The Proof",
+    "proof_line2": "It settles 25 cm higher",
+    "proof_delta_sub": "higher than before",
+    "proof_before_label": "Before  2.90 m",
+    "proof_after_label": "After  2.65 m",
+    "proof_bottom": "Same math: Braess's Paradox — shortcuts slow traffic",
+    "close_line1": "Wait — it jumped up 25 cm.",
+    "close_line2a": "Where did the energy",
+    "close_line2b": "come from?",
+    "close_prompt": "Drop your guess below",
+    "handle_tag": "@waitwhatphysics"
+  },
+  "acts": [
+    {
+      "id": "hook",
+      "label": "ACT 1 · HOOK (0.0–3.2s)",
+      "start": 0.0,
+      "end": 3.2
+    },
+    {
+      "id": "setup",
+      "label": "ACT 2 · SETUP (3.2–8.2s)",
+      "start": 3.2,
+      "end": 8.2
+    },
+    {
+      "id": "xray",
+      "label": "ACT 3 · X-RAY FORCES (8.2–14.66s)",
+      "start": 8.2,
+      "end": 14.66
+    },
+    {
+      "id": "cut",
+      "label": "ACT 4 · CUT & RECOIL (14.66–21.5s)",
+      "start": 14.66,
+      "end": 21.5
+    },
+    {
+      "id": "proof",
+      "label": "ACT 5 · PROOF + TWIST (21.5–26.8s)",
+      "start": 21.5,
+      "end": 26.8
+    },
+    {
+      "id": "close",
+      "label": "ACT 6 · QUESTION (26.8–32.0s)",
+      "start": 26.8,
+      "end": 32.0
+    }
+  ],
+  "events": {
+    "hook_hit": 0.0,
+    "hook_push": 0.9,
+    "hook_scissors_in": 1.25,
+    "hook_snip": 1.8,
+    "rewind_snap": 3.22,
+    "pop_spring1": 4.0,
+    "pop_spring2": 4.7,
+    "pop_slack": 5.55,
+    "pop_cutme": 6.5,
+    "xray_start": 8.2,
+    "force_top": 8.85,
+    "force_bottom": 9.85,
+    "series_pill": 10.9,
+    "tension_build": 12.6,
+    "main_scissors_in": 13.45,
+    "vacuum_start": 14.66,
+    "main_snip": 14.8,
+    "rope_whip": 15.22,
+    "recoil_peak_1": 15.82,
+    "recoil_dip_1": 16.6,
+    "recoil_peak_2": 17.4,
+    "settled": 20.2,
+    "proof_start": 21.5,
+    "proof_badge": 22.1,
+    "twist_tag": 23.4,
+    "close_start": 26.8,
+    "close_question": 27.2
+  },
+  "hit_stops": [
+    {
+      "t": 1.8,
+      "dur": 0.1,
+      "shake": 14,
+      "flash": 0.19,
+      "chroma": 9,
+      "label": "hook_snip"
+    },
+    {
+      "t": 14.8,
+      "dur": 0.133,
+      "shake": 22,
+      "flash": 0.24,
+      "chroma": 13,
+      "label": "main_snip"
+    },
+    {
+      "t": 15.22,
+      "dur": 0.1,
+      "shake": 18,
+      "flash": 0.15,
+      "chroma": 9,
+      "label": "rope_whip"
+    },
+    {
+      "t": 22.1,
+      "dur": 0.1,
+      "shake": 12,
+      "flash": 0.14,
+      "chroma": 6,
+      "label": "proof_badge"
+    }
+  ],
+  "keyframes": [
+    {
+      "t": 0.72,
+      "name": "kf_01_hook_v2_1",
+      "label": "1. HOOK 3D TILT (0.72s)"
+    },
+    {
+      "t": 1.84,
+      "name": "kf_02_impact_v2_1",
+      "label": "2. HOOK HIT-STOP (1.84s)"
+    },
+    {
+      "t": 9.15,
+      "name": "kf_03_xray_v2_1",
+      "label": "3. X-RAY TRACK (9.15s)"
+    },
+    {
+      "t": 15.92,
+      "name": "kf_04_recoil_v2_1",
+      "label": "4. RECOIL LIFT (15.92s)"
+    },
+    {
+      "t": 24.4,
+      "name": "kf_05_proof_v2_1",
+      "label": "5. PROOF +25 cm (24.4s)"
+    },
+    {
+      "t": 29.8,
+      "name": "kf_06_close_v2_1",
+      "label": "6. QUESTION (29.8s)"
+    }
+  ],
+  "extra_keyframes": [
+    {
+      "t": 6.8,
+      "name": "kf_x_setup_v2_1"
+    },
+    {
+      "t": 10.5,
+      "name": "kf_x_xray_10_5s_v2_1"
+    },
+    {
+      "t": 12.2,
+      "name": "kf_x_xray_wide_v2_1"
+    },
+    {
+      "t": 14.84,
+      "name": "kf_x_main_impact_v2_1"
+    }
+  ],
+  "audio": {
+    "wav_path": "../../audio/soundtrack_v2.wav",
+    "beats_path": "../../audio/beats_v2.json"
+  },
+  "publish": {
+    "short_title": "I cut one string and the weight went UP"
+  }
+}

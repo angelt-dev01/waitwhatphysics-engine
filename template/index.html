@@ -1,0 +1,1396 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=1080, height=1920, initial-scale=1.0" />
+<title>WaitWhatPhysics v2.1 — Cinema Editorial Borderless 3D Engine</title>
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 1080px;
+    height: 1920px;
+    overflow: hidden;
+    background: #060912;
+  }
+  canvas {
+    display: block;
+    width: 1080px;
+    height: 1920px;
+  }
+</style>
+</head>
+<body>
+<canvas id="c" width="1080" height="1920"></canvas>
+<script>
+(() => {
+  "use strict";
+
+  const canvas = document.getElementById("c");
+  const ctx = canvas.getContext("2d");
+
+  const worldCanvas = document.createElement("canvas");
+  worldCanvas.width = 1080;
+  worldCanvas.height = 1920;
+  const wctx = worldCanvas.getContext("2d");
+
+  const fxCanvas = document.createElement("canvas");
+  fxCanvas.width = 1080;
+  fxCanvas.height = 1920;
+  const fctx = fxCanvas.getContext("2d");
+
+  let SPEC = null;
+  let BEATS = null;
+  let PHYS = null;
+  let currentLabelBoxes = [];
+
+  const ASSETS = {
+    nebula: { img: null, ready: false },
+    dust: { img: null, ready: false },
+  };
+
+  const STARS = (() => {
+    const arr = [];
+    let s = 928371;
+    const rand = () => {
+      s = (s * 1664525 + 1013904223) >>> 0;
+      return s / 4294967296;
+    };
+    for (let i = 0; i < 160; i++) {
+      arr.push({
+        x: (rand() - 0.5) * 1900,
+        y: (rand() - 0.5) * 2800,
+        z: 0.25 + rand() * 0.95,
+        r: 0.7 + rand() * 2.1,
+        a: 0.18 + rand() * 0.65,
+        hue: rand() > 0.78 ? "#FFD447" : rand() > 0.45 ? "#38E8FF" : "#F6F7FB",
+      });
+    }
+    return arr;
+  })();
+
+  // -------------------------------------------------------------------------
+  // Math & Easing
+  // -------------------------------------------------------------------------
+  const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const invLerp = (a, b, v) => clamp((v - a) / (b - a || 1e-9), 0, 1);
+
+  const easeOutCubic = (t) => 1 - Math.pow(1 - clamp(t, 0, 1), 3);
+  const easeInCubic = (t) => Math.pow(clamp(t, 0, 1), 3);
+  const easeInOutCubic = (t) => {
+    t = clamp(t, 0, 1);
+    return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+  };
+  const easeOutExpo = (t) => (t >= 1 ? 1 : 1 - Math.pow(2, -10 * clamp(t, 0, 1)));
+  const easeOutBack = (t) => {
+    t = clamp(t, 0, 1);
+    const c1 = 1.70158, c3 = c1 + 1;
+    return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2);
+  };
+
+  function getBeatPulse(t) {
+    if (!BEATS || !BEATS.bass_30fps || !BEATS.bass_30fps.length) {
+      const bpm = (SPEC && SPEC.meta && SPEC.meta.bpm) || 80;
+      const ph = (t * bpm / 60) % 1;
+      return Math.pow(Math.max(0, 1 - ph * 2.1), 2);
+    }
+    const fps = BEATS.fps || 30;
+    const idx = clamp(Math.floor(t * fps), 0, BEATS.bass_30fps.length - 1);
+    return BEATS.bass_30fps[idx] || 0;
+  }
+
+  function loadAssetImage(key, uri) {
+    return new Promise((resolve) => {
+      if (!uri) return resolve(false);
+      const img = new Image();
+      img.onload = () => { ASSETS[key].img = img; ASSETS[key].ready = true; resolve(true); };
+      img.onerror = () => resolve(false);
+      img.src = uri;
+    });
+  }
+
+  function derivePhysics(p) {
+    const m = p.mass_kg, g = p.gravity_m_s2, k = p.spring_k_n_m;
+    const r = p.rest_len_m, lc = p.cut_len_m, Ls = p.safety_len_m;
+    const W = m * g;
+    const F_before = W, ext_before = F_before / k, len_before = r + ext_before;
+    const yA_before = len_before, yB_before = len_before + lc, yM_before = yB_before + len_before;
+    const U_before = 2 * 0.5 * k * ext_before * ext_before;
+    const span_before = yB_before;
+    const slack_excess = Math.max(0, Ls - span_before);
+    const bow_m = Math.sqrt((3 * span_before * slack_excess) / 8);
+
+    const F_after = W / 2, ext_after = F_after / k, len_after = r + ext_after;
+    const yA_after = len_after, yB_after = Ls, yM_after = len_after + Ls;
+    const U_after = 2 * 0.5 * k * ext_after * ext_after;
+    const delta_m = yM_before - yM_after;
+    return {
+      m, g, k, r, lc, Ls, W,
+      F_before, ext_before, len_before, yA_before, yB_before, yM_before, U_before,
+      span_before, slack_excess, bow_m,
+      F_after, ext_after, len_after, yA_after, yB_after, yM_after, U_after,
+      delta_m, delta_cm: Math.round(delta_m * 100),
+    };
+  }
+
+  function computeHitStop(t) {
+    const stops = (SPEC && SPEC.hit_stops) || [];
+    let physFreezeOffset = 0, shakeMag = 0, flash = 0, chroma = 0, inFreeze = false;
+    for (const hs of stops) {
+      const start = hs.t, end = hs.t + hs.dur;
+      if (t >= start && t < end) {
+        inFreeze = true;
+        physFreezeOffset += (t - start);
+        const k = 1 - (t - start) / hs.dur;
+        shakeMag = Math.max(shakeMag, hs.shake * (0.75 + 0.25 * k));
+        flash = Math.max(flash, hs.flash * (0.6 + 0.4 * k));
+        chroma = Math.max(chroma, hs.chroma);
+      } else if (t >= end) {
+        physFreezeOffset += hs.dur;
+        const dt = t - end;
+        if (dt < 0.42) {
+          const dec = Math.exp(-dt * 8.5);
+          shakeMag = Math.max(shakeMag, hs.shake * 0.65 * dec);
+          flash = Math.max(flash, hs.flash * 0.45 * Math.exp(-dt * 12));
+          chroma = Math.max(chroma, hs.chroma * 0.65 * Math.exp(-dt * 11));
+        }
+      }
+    }
+    return { physT: Math.max(0, t - physFreezeOffset * 0.35), inFreeze, shakeMag, flash, chroma };
+  }
+
+  // -------------------------------------------------------------------------
+  // 3D Perspective Camera (v2.1 Framing Fix: Beat 3 block stays <= y 1540!)
+  // -------------------------------------------------------------------------
+  const FOCAL = 1080;
+
+  function evalRawCamera(t) {
+    const L = SPEC.rig_layout;
+    const cx = L.center_x, yCeil = L.ceiling_y, sc = L.scale_px_per_m;
+    const midCutY = yCeil + (PHYS.yA_before + PHYS.yB_before) * 0.5 * sc;
+    const topSpringY = yCeil + 0.70 * sc;
+    const botSpringY = yCeil + 2.20 * sc;
+    const rigMidY = yCeil + 1.48 * sc;
+
+    const breathX = Math.sin(t * 0.62) * 8;
+    const breathY = Math.cos(t * 0.48) * 6;
+    const driftRoll = Math.sin(t * 0.41) * 0.008;
+
+    let x = cx, y = rigMidY, z = 0, tiltX = 0.06, tiltY = -0.10, roll = 0.0, dof = 1.0;
+
+    if (t < 3.2) {
+      if (t < 0.90) {
+        const p = easeOutCubic(t / 0.90);
+        x = lerp(cx - 24, cx, p);
+        y = lerp(rigMidY + 55, rigMidY, p);
+        z = lerp(-190, -25, p);
+        tiltX = lerp(-0.16, -0.09, p);
+        tiltY = lerp(0.24, 0.14, p);
+        roll = lerp(-0.065, -0.028, p);
+        dof = 2.0;
+      } else if (t < 1.80) {
+        const p = easeInOutCubic(invLerp(0.90, 1.55, t));
+        x = lerp(cx, cx + 8, p);
+        y = lerp(rigMidY, midCutY, p);
+        z = lerp(-25, 245, p);
+        tiltX = lerp(-0.09, 0.04, p);
+        tiltY = lerp(0.14, -0.11, p);
+        roll = lerp(-0.028, 0.036, p);
+        dof = lerp(2.0, 8.5, p);
+      } else {
+        const p = easeOutExpo(invLerp(1.88, 2.55, t));
+        x = lerp(cx + 8, cx, p);
+        y = lerp(midCutY, rigMidY - 20, p);
+        z = lerp(245, -35, p);
+        tiltX = lerp(0.04, 0.05, p);
+        tiltY = lerp(-0.11, -0.08, p);
+        roll = lerp(0.036, -0.015, p);
+        dof = lerp(8.5, 1.5, p);
+      }
+    } else if (t < 8.2) {
+      const rw = easeOutExpo(invLerp(3.20, 3.80, t));
+      x = cx;
+      y = lerp(rigMidY - 20, rigMidY, rw);
+      z = lerp(-35, 10, rw);
+      tiltX = lerp(0.05, 0.09, rw) + Math.sin(t * 0.55) * 0.022;
+      tiltY = lerp(-0.08, -0.15, rw) + Math.cos(t * 0.45) * 0.045;
+      roll = lerp(-0.015, 0.022, rw) * (1 - invLerp(5.8, 7.6, t));
+      dof = 1.6;
+      if (t >= 6.40) {
+        const np = easeInOutCubic(invLerp(6.40, 7.20, t));
+        y = lerp(rigMidY, midCutY, np * 0.32);
+        z = lerp(10, 120, np);
+        dof = lerp(1.6, 4.5, np);
+      }
+    } else if (t < 14.66) {
+      // v2.1 FRAMING FIX: keep entire 3D 1.0 kg block INSIDE y <= 1540 at t=9.15s AND t=10.5s!
+      if (t < 9.55) {
+        const p = easeOutExpo(invLerp(8.20, 8.85, t));
+        x = lerp(cx, cx - 14, p);
+        y = lerp(rigMidY, topSpringY + 215, p);
+        z = lerp(25, 36, p);
+        tiltX = lerp(0.08, 0.09, p);
+        tiltY = lerp(-0.10, 0.12, p);
+        roll = lerp(0.01, -0.024, p);
+        dof = lerp(3.0, 5.2, p);
+      } else if (t < 10.65) {
+        const p = easeInOutCubic(invLerp(9.55, 10.05, t));
+        x = lerp(cx - 14, cx + 14, p);
+        y = lerp(topSpringY + 215, botSpringY - 195, p);
+        z = lerp(36, 42, p);
+        tiltX = lerp(0.09, -0.07, p);
+        tiltY = lerp(0.12, -0.12, p);
+        roll = lerp(-0.024, 0.024, p);
+        dof = 5.2;
+      } else if (t < 12.60) {
+        const p = easeOutExpo(invLerp(10.65, 11.30, t));
+        x = lerp(cx + 14, cx, p);
+        y = lerp(botSpringY - 195, rigMidY, p);
+        z = lerp(42, -25, p);
+        tiltX = lerp(-0.07, 0.06, p);
+        tiltY = lerp(-0.12, -0.11, p);
+        roll = lerp(0.024, -0.012, p);
+        dof = lerp(5.2, 1.5, p);
+      } else {
+        const p = easeInCubic(invLerp(12.60, 14.66, t));
+        x = cx;
+        y = lerp(rigMidY, midCutY, p);
+        z = lerp(-25, 255, p);
+        tiltX = lerp(0.06, 0.02, p);
+        tiltY = lerp(-0.11, 0.05, p);
+        roll = lerp(-0.012, -0.048, p);
+        dof = lerp(1.5, 9.0, p);
+      }
+    } else if (t < 21.5) {
+      if (t < 15.22) {
+        x = cx;
+        y = midCutY + (t - 14.80) * 160;
+        z = lerp(255, 150, invLerp(14.80, 15.22, t));
+        tiltX = 0.04; tiltY = 0.05; roll = -0.040; dof = 6.5;
+      } else if (t < 16.40) {
+        const p = easeOutExpo(invLerp(15.22, 16.10, t));
+        x = cx;
+        y = lerp(midCutY + 80, rigMidY + 55, p);
+        z = lerp(150, -48, p);
+        tiltX = lerp(0.04, 0.07, p);
+        tiltY = lerp(0.05, -0.10, p);
+        roll = lerp(-0.040, 0.026, p);
+        dof = lerp(6.5, 2.0, p);
+      } else {
+        const p = easeInOutCubic(invLerp(16.40, 21.20, t));
+        x = cx;
+        y = lerp(rigMidY + 55, rigMidY + 28, p);
+        z = lerp(-48, 22, p);
+        tiltX = lerp(0.07, 0.03, p);
+        tiltY = lerp(-0.10, 0.06, p);
+        roll = lerp(0.026, -0.008, p);
+        dof = 1.8;
+      }
+    } else if (t < 26.8) {
+      const p = easeOutExpo(invLerp(21.50, 22.25, t));
+      x = cx;
+      y = lerp(rigMidY + 28, rigMidY, p);
+      z = lerp(22, -16, p);
+      tiltX = lerp(0.03, 0.015, p);
+      tiltY = lerp(0.06, -0.025, p);
+      roll = lerp(-0.008, 0.0, p);
+      dof = 1.0;
+    } else {
+      const p = easeInOutCubic(invLerp(26.80, 31.80, t));
+      x = cx;
+      y = lerp(rigMidY, rigMidY - 24, p);
+      z = lerp(-16, -150, p);
+      tiltX = lerp(0.015, 0.08, p);
+      tiltY = lerp(-0.025, 0.14, p);
+      roll = lerp(0.0, -0.018, p);
+      dof = lerp(1.0, 8.5, p);
+    }
+
+    return { x: x + breathX, y: y + breathY, z, tiltX, tiltY, roll: roll + driftRoll, dof };
+  }
+
+  function makeProjector(cam, shakeX = 0, shakeY = 0) {
+    const ucx = (SPEC.rig_layout && SPEC.rig_layout.center_x != null) ? SPEC.rig_layout.center_x : 493, ucy = 910;
+    const cxR = Math.cos(cam.tiltX), sxR = Math.sin(cam.tiltX);
+    const cyR = Math.cos(cam.tiltY), syR = Math.sin(cam.tiltY);
+    const czR = Math.cos(cam.roll), szR = Math.sin(cam.roll);
+    return (wx, wy, wz = 0) => {
+      const px = wx - cam.x, py = wy - cam.y, pz = wz;
+      const x1 = px * cyR + pz * syR;
+      const z1 = -px * syR + pz * cyR;
+      const y2 = py * cxR - z1 * sxR;
+      const z2 = py * sxR + z1 * cxR;
+      const x3 = x1 * czR - y2 * szR;
+      const y3 = x1 * szR + y2 * czR;
+      const scale = FOCAL / Math.max(220, FOCAL - cam.z - z2);
+      return { x: ucx + x3 * scale + shakeX, y: ucy + y3 * scale + shakeY, s: scale, z: z2 };
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // Cosmic Parallax Background (0.18x Far / 0.42x Mid / 0.65–1.35x Stars)
+  // -------------------------------------------------------------------------
+  function drawCoverImage(tc, img, scaleFactor, offX, offY, rot, alpha, composite = "source-over") {
+    const W = 1080, H = 1920;
+    const ir = img.width / Math.max(img.height, 1);
+    const cr = W / H;
+    const dh = ir > cr ? H * scaleFactor : (W * scaleFactor) / ir;
+    const dw = ir > cr ? dh * ir : W * scaleFactor;
+    tc.save();
+    tc.globalAlpha = clamp(alpha, 0, 1);
+    tc.globalCompositeOperation = composite;
+    tc.translate(W / 2 + offX, H / 2 + offY);
+    tc.rotate(rot);
+    tc.drawImage(img, -dw / 2, -dh / 2, dw, dh);
+    tc.restore();
+  }
+
+  function drawCosmicBackground(t, cam, focusDim) {
+    const W = 1080, H = 1920;
+    const pulse = getBeatPulse(t);
+    const dxCam = -(cam.x - SPEC.rig_layout.center_x) - cam.tiltY * 920;
+    const dyCam = -(cam.y - 890) + cam.tiltX * 810;
+    const parX = dxCam * 0.18;
+    const parY = dyCam * 0.18;
+    const bgScale = 1.36 + clamp(cam.z / 2600, -0.04, 0.14);
+    const bgBlur = clamp(cam.dof * 0.85, 0, 9.0);
+
+    ctx.fillStyle = SPEC.palette.bg;
+    ctx.fillRect(0, 0, W, H);
+
+    if (ASSETS.nebula.ready) {
+      ctx.save();
+      if (bgBlur > 0.35) ctx.filter = `blur(${bgBlur.toFixed(1)}px)`;
+      drawCoverImage(ctx, ASSETS.nebula.img, bgScale, parX, parY, cam.roll * 0.32, 0.90 * (1 - focusDim * 0.28));
+      ctx.restore();
+    }
+
+    const scrim = ctx.createRadialGradient(516, 900, 120, 516, 900, 1080);
+    scrim.addColorStop(0, "rgba(6, 9, 18, 0.28)");
+    scrim.addColorStop(0.7, "rgba(6, 9, 18, 0.54)");
+    scrim.addColorStop(1, "rgba(4, 6, 14, 0.80)");
+    ctx.fillStyle = scrim;
+    ctx.fillRect(0, 0, W, H);
+
+    if (ASSETS.dust.ready) {
+      ctx.save();
+      if (bgBlur > 0.6) ctx.filter = `blur(${(bgBlur * 0.55).toFixed(1)}px)`;
+      drawCoverImage(
+        ctx, ASSETS.dust.img, 1.44 + clamp(cam.z / 1800, -0.04, 0.18),
+        dxCam * 0.42 + Math.sin(t * 0.28) * 18, dyCam * 0.42 - t * 6,
+        cam.roll * 0.55, (0.34 + pulse * 0.10) * (1 - focusDim * 0.32), "screen"
+      );
+      ctx.restore();
+    }
+
+    ctx.save();
+    for (const st of STARS) {
+      const sm = 0.65 + (st.z - 0.25) / 0.95 * 0.70;
+      const spx = 540 + (st.x + dxCam * sm) * (1 + clamp(cam.z / 2200, -0.08, 0.22) * st.z);
+      const spy = 960 + (st.y + dyCam * sm - t * 8 * st.z);
+      const wx = ((spx % W) + W) % W, wy = ((spy % H) + H) % H;
+      ctx.globalAlpha = st.a * (0.72 + 0.28 * Math.sin(t * (1.5 + st.z * 2) + st.x)) * (1 - focusDim * 0.30);
+      ctx.fillStyle = st.hue;
+      ctx.beginPath();
+      ctx.arc(wx, wy, st.r * (1 + cam.dof * 0.08 * st.z), 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  // -------------------------------------------------------------------------
+  // 3D World Physics Rig Renderer (Unchanged excellence from v2!)
+  // -------------------------------------------------------------------------
+  function roundRectOn(c, x, y, w, h, rad) {
+    const r = Math.min(rad, w / 2, h / 2);
+    c.beginPath();
+    c.moveTo(x + r, y);
+    c.arcTo(x + w, y, x + w, y + h, r);
+    c.arcTo(x + w, y + h, x, y + h, r);
+    c.arcTo(x, y + h, x, y, r);
+    c.arcTo(x, y, x + w, y, r);
+    c.closePath();
+  }
+
+  function renderWorldToContext(c, t, physT, cam, shakeX, shakeY, state) {
+    c.clearRect(0, 0, 1080, 1920);
+    const P = SPEC.palette, L = SPEC.rig_layout;
+    const cx = L.center_x, yCeil = L.ceiling_y, scale = L.scale_px_per_m;
+    const proj = makeProjector(cam, shakeX, shakeY);
+    const pulse = getBeatPulse(t);
+
+    // Recessed 3D blueprint coordinate grid plane
+    c.save();
+    c.globalAlpha = lerp(0.82, 0.24, state.closeFade);
+    c.strokeStyle = P.grid_line;
+    c.lineWidth = 1.4;
+    for (let gx = -120; gx <= 1160; gx += 120) {
+      const p1 = proj(gx, 120, -150), p2 = proj(gx, 1680, -150);
+      c.beginPath(); c.moveTo(p1.x, p1.y); c.lineTo(p2.x, p2.y); c.stroke();
+    }
+    for (let gy = 160; gy <= 1640; gy += 120) {
+      const p1 = proj(-120, gy, -150), p2 = proj(1160, gy, -150);
+      c.beginPath(); c.moveTo(p1.x, p1.y); c.lineTo(p2.x, p2.y); c.stroke();
+    }
+    c.fillStyle = P.grid_dot;
+    for (let gx = 0; gx <= 1080; gx += 120) {
+      for (let gy = 280; gy <= 1560; gy += 120) {
+        const pt = proj(gx, gy, -150);
+        c.beginPath(); c.arc(pt.x, pt.y, (1.8 + pulse * 0.7) * pt.s, 0, Math.PI * 2); c.fill();
+      }
+    }
+    c.restore();
+
+    c.save();
+    c.globalAlpha = state.rigAlpha;
+
+    const laneHalf = L.lane_half_px * state.sep;
+    const xLeft = cx - laneHalf, xRight = cx + laneHalf;
+    const yAPx = yCeil + state.yA * scale, yBPx = yCeil + state.yB * scale, yMPx = yCeil + state.yM * scale;
+    const yBeforePx = yCeil + PHYS.yM_before * scale, yAfterPx = yCeil + PHYS.yM_after * scale;
+
+    if (state.showGhostBaseline) {
+      const g1 = proj(L.ruler_x + 12, yBeforePx, -14), g2 = proj(880, yBeforePx, -14);
+      c.save();
+      c.globalAlpha = state.rigAlpha * state.ghostAlpha;
+      const gm1 = proj(cx - L.mass_w / 2, yBeforePx + 8, -14), gm2 = proj(cx + L.mass_w / 2, yBeforePx + 8, -14);
+      const gm3 = proj(cx + L.mass_w / 2, yBeforePx + 8 + L.mass_h, -14), gm4 = proj(cx - L.mass_w / 2, yBeforePx + 8 + L.mass_h, -14);
+      c.setLineDash([10, 8]);
+      c.strokeStyle = "rgba(166, 184, 206, 0.52)";
+      c.lineWidth = 2.4;
+      c.beginPath(); c.moveTo(gm1.x, gm1.y); c.lineTo(gm2.x, gm2.y); c.lineTo(gm3.x, gm3.y); c.lineTo(gm4.x, gm4.y); c.closePath(); c.stroke();
+      c.setLineDash([14, 10]);
+      c.beginPath(); c.moveTo(g1.x, g1.y); c.lineTo(g2.x, g2.y);
+      c.strokeStyle = P.slate; c.lineWidth = 2.6; c.stroke();
+      c.setLineDash([]);
+      c.restore();
+    }
+    if (state.isProof) {
+      const pAlpha = easeOutCubic(invLerp(SPEC.events.proof_start, SPEC.events.proof_start + 0.4, t));
+      const a1 = proj(L.ruler_x + 6, yAfterPx, -8), a2 = proj(880, yAfterPx, -8);
+      c.save();
+      c.globalAlpha = pAlpha;
+      c.shadowColor = "rgba(255, 212, 71, 0.65)";
+      c.shadowBlur = 20;
+      c.beginPath(); c.moveTo(a1.x, a1.y); c.lineTo(a2.x, a2.y);
+      c.strokeStyle = P.yellow; c.lineWidth = 3.4; c.stroke();
+      c.restore();
+
+      const brBot = proj(682, yBeforePx, -6), brTop = proj(682, yAfterPx, -6);
+      c.save();
+      c.globalAlpha = pAlpha;
+      c.strokeStyle = P.yellow; c.fillStyle = P.yellow; c.lineWidth = 3.2;
+      c.beginPath(); c.moveTo(brBot.x, brBot.y - 3); c.lineTo(brTop.x, brTop.y + 4); c.stroke();
+      const ang = Math.atan2(brTop.y - brBot.y, brTop.x - brBot.x);
+      c.beginPath();
+      c.moveTo(brTop.x, brTop.y);
+      c.lineTo(brTop.x - Math.cos(ang - 0.52) * 15, brTop.y - Math.sin(ang - 0.52) * 15);
+      c.lineTo(brTop.x - Math.cos(ang + 0.52) * 15, brTop.y - Math.sin(ang + 0.52) * 15);
+      c.closePath(); c.fill();
+      c.restore();
+    }
+
+    // Minimal 3D vertical ruler
+    const rTop = proj(L.ruler_x, yCeil, -8), rBot = proj(L.ruler_x, yCeil + 3.05 * scale, -8);
+    c.save();
+    c.strokeStyle = "rgba(166, 184, 206, 0.42)"; c.lineWidth = 1.8;
+    c.beginPath(); c.moveTo(rTop.x, rTop.y); c.lineTo(rBot.x, rBot.y); c.stroke();
+    for (let m = 0; m <= 3.01; m += 0.5) {
+      const major = Math.abs(m - Math.round(m)) < 0.01;
+      const t1 = proj(L.ruler_x - (major ? 12 : 6), yCeil + m * scale, -8);
+      const t2 = proj(L.ruler_x + (major ? 6 : 3), yCeil + m * scale, -8);
+      c.strokeStyle = major ? "rgba(246, 247, 251, 0.62)" : "rgba(166, 184, 206, 0.28)";
+      c.beginPath(); c.moveTo(t1.x, t1.y); c.lineTo(t2.x, t2.y); c.stroke();
+    }
+    const rPtr = proj(L.ruler_x + 4, clamp(yMPx, yCeil, yCeil + 3.05 * scale), -6);
+    c.fillStyle = state.cutDone ? P.yellow : P.coral;
+    c.beginPath();
+    c.moveTo(rPtr.x, rPtr.y);
+    c.lineTo(rPtr.x + 13 * rPtr.s, rPtr.y - 6.5 * rPtr.s);
+    c.lineTo(rPtr.x + 13 * rPtr.s, rPtr.y + 6.5 * rPtr.s);
+    c.closePath(); c.fill();
+    c.restore();
+
+    // Brushed-titanium 3D ceiling beam
+    const beamH = 26;
+    const bTL = proj(238, yCeil - beamH, 12), bTR = proj(794, yCeil - beamH, 12);
+    const bBR = proj(794, yCeil, 12), bBL = proj(238, yCeil, 12);
+    const backTL = proj(238, yCeil - beamH, -24), backTR = proj(794, yCeil - beamH, -24);
+    c.save();
+    c.beginPath(); c.moveTo(bTL.x, bTL.y); c.lineTo(backTL.x, backTL.y); c.lineTo(backTR.x, backTR.y); c.lineTo(bTR.x, bTR.y); c.closePath();
+    c.fillStyle = "#2A3954"; c.fill();
+    c.beginPath(); c.moveTo(bTL.x, bTL.y); c.lineTo(bTR.x, bTR.y); c.lineTo(bBR.x, bBR.y); c.lineTo(bBL.x, bBL.y); c.closePath();
+    const bg = c.createLinearGradient(bTL.x, bTL.y, bBL.x, bBL.y);
+    bg.addColorStop(0, "#3D506E"); bg.addColorStop(0.45, "#1E293E"); bg.addColorStop(1, "#0E1524");
+    c.fillStyle = bg; c.fill();
+    c.strokeStyle = "#A9BDD6"; c.lineWidth = 2.0; c.stroke();
+    c.beginPath(); c.moveTo(bBL.x, bBL.y); c.lineTo(bBR.x, bBR.y);
+    c.strokeStyle = "rgba(246, 247, 251, 0.85)"; c.lineWidth = 2.6; c.stroke();
+    c.restore();
+
+    const drawCord3D = (x1, y1, x2, y2, bowPx, vibPx, color, glow) => {
+      c.save();
+      if (glow) { c.shadowColor = glow; c.shadowBlur = 18; }
+      c.beginPath();
+      for (let i = 0; i <= 42; i++) {
+        const s = i / 42, bulge = Math.sin(Math.PI * s);
+        const pt = proj(lerp(x1, x2, s) + bowPx * bulge + vibPx * bulge, lerp(y1, y2, s), -4 + bulge * 14 * (bowPx !== 0 ? 1 : 0));
+        if (i === 0) c.moveTo(pt.x, pt.y); else c.lineTo(pt.x, pt.y);
+      }
+      const scM = proj(cx, (y1 + y2) / 2, 0).s;
+      c.strokeStyle = "rgba(6, 9, 18, 0.65)"; c.lineWidth = 8.0 * scM; c.lineCap = "round"; c.stroke();
+      c.strokeStyle = color; c.lineWidth = 4.2 * scM; c.stroke();
+      c.restore();
+    };
+    const bowPx = PHYS.bow_m * scale * state.bowScale;
+    const cordColor = state.slackHighlight > 0.05 ? (state.slackHighlight > 0.5 ? "#EEF4FF" : P.yellow) : (state.cutDone && state.sep > 0.35 ? "#E4EEFF" : "#9AB0CC");
+    drawCord3D(xRight, yCeil, xRight, yBPx, bowPx, state.vibPx, cordColor, state.slackHighlight > 0.05 ? "rgba(255,212,71,0.45)" : null);
+    drawCord3D(xLeft, yAPx, xLeft, yMPx, -bowPx, -state.vibPx, cordColor, state.slackHighlight > 0.05 ? "rgba(255,212,71,0.45)" : null);
+
+    const drawSpring3D = (x, yTop, yBot, color, glowBlur) => {
+      const total = Math.max(24, yBot - yTop), stem = Math.min(20, total * 0.12);
+      const bt = yTop + stem, bb = yBot - stem, bodyLen = Math.max(14, bb - bt);
+      const turns = 10, rad = 25, segs = 120;
+      const scM = proj(x, (yTop + yBot) * 0.5, 0).s;
+      const sT1 = proj(x, yTop, 0), sT2 = proj(x + rad, bt, 0);
+      const sB1 = proj(x + rad, bb, 0), sB2 = proj(x, yBot, 0);
+      c.save(); c.strokeStyle = color; c.lineWidth = 5.0 * sT1.s; c.lineCap = "round";
+      c.beginPath(); c.moveTo(sT1.x, sT1.y); c.lineTo(sT2.x, sT2.y); c.stroke();
+      c.beginPath(); c.moveTo(sB1.x, sB1.y); c.lineTo(sB2.x, sB2.y); c.stroke(); c.restore();
+
+      const drawPass = (wantFront) => {
+        c.save();
+        if (wantFront && glowBlur > 0) { c.shadowColor = P.cyan; c.shadowBlur = glowBlur; }
+        c.lineCap = "round"; c.lineJoin = "round";
+        let inSeg = false; c.beginPath();
+        for (let i = 0; i <= segs; i++) {
+          const u = i / segs, theta = u * turns * Math.PI * 2;
+          const isFront = Math.sin(theta) >= 0;
+          const pt = proj(x + Math.cos(theta) * rad, bt + u * bodyLen, Math.sin(theta) * rad);
+          if (isFront === wantFront) { if (!inSeg) { c.moveTo(pt.x, pt.y); inSeg = true; } else c.lineTo(pt.x, pt.y); }
+          else inSeg = false;
+        }
+        c.strokeStyle = wantFront ? color : "rgba(130, 175, 210, 0.34)";
+        c.lineWidth = (wantFront ? 5.8 : 4.2) * scM; c.stroke();
+        if (wantFront) { c.shadowBlur = 0; c.strokeStyle = "rgba(246,252,255,0.65)"; c.lineWidth = 1.6 * scM; c.stroke(); }
+        c.restore();
+      };
+      drawPass(false); drawPass(true);
+    };
+    drawSpring3D(xLeft, yCeil, yAPx, state.spring1Color, state.spring1Glow);
+    drawSpring3D(xRight, yBPx, yMPx, state.spring2Color, state.spring2Glow);
+
+    const pA = proj(xLeft, yAPx, 4), pB = proj(xRight, yBPx, 4);
+    if (!state.cutDone) {
+      c.save();
+      c.shadowColor = P.yellow; c.shadowBlur = 22 + state.cutHighlight * 24;
+      c.beginPath(); c.moveTo(pA.x, pA.y); c.lineTo(pB.x, pB.y);
+      c.strokeStyle = P.yellow; c.lineWidth = 8.5 * pA.s; c.lineCap = "round"; c.stroke();
+      c.shadowBlur = 0; c.strokeStyle = "#FFF9D9"; c.lineWidth = 3.0 * pA.s; c.stroke();
+      c.restore();
+    } else if (state.cutAge >= 0 && state.cutAge < 0.55) {
+      const sp = state.cutAge / 0.55;
+      c.save(); c.globalAlpha = state.rigAlpha * (1 - sp);
+      c.strokeStyle = P.yellow; c.lineWidth = 5.5 * pA.s; c.lineCap = "round";
+      c.beginPath();
+      c.moveTo(pA.x, pA.y); c.lineTo(pA.x - sp * 22 * pA.s, pA.y + 16 * (1 - sp * 0.3) * pA.s);
+      c.moveTo(pB.x, pB.y); c.lineTo(pB.x + sp * 22 * pB.s, pB.y - 16 * (1 - sp * 0.3) * pB.s);
+      c.stroke(); c.restore();
+    }
+
+    const drawNode3D = (wx, wy, rad, glow) => {
+      const pt = proj(wx, wy, 6);
+      c.save();
+      if (glow) { c.shadowColor = glow; c.shadowBlur = 18; }
+      c.beginPath(); c.arc(pt.x, pt.y, rad * pt.s, 0, Math.PI * 2);
+      const ng = c.createRadialGradient(pt.x - rad * 0.3 * pt.s, pt.y - rad * 0.3 * pt.s, 1, pt.x, pt.y, rad * pt.s);
+      ng.addColorStop(0, "#FFFFFF"); ng.addColorStop(0.5, "#364A68"); ng.addColorStop(1, "#0B111E");
+      c.fillStyle = ng; c.fill();
+      c.lineWidth = 2.4 * pt.s; c.strokeStyle = P.chalk; c.stroke();
+      c.restore();
+    };
+    drawNode3D(xLeft, yCeil, 8, null);
+    if (laneHalf > 6) drawNode3D(xRight, yCeil, 8, null);
+    drawNode3D(xLeft, yAPx, 8.5, state.cutDone ? null : P.yellow);
+    drawNode3D(xRight, yBPx, 8.5, state.cutDone ? null : P.yellow);
+
+    if (state.forceAlpha > 0.02) {
+      const drawArrows3D = (wx, yT, yB, fN, side, alpha) => {
+        if (alpha <= 0.02) return;
+        const midY = (yT + yB) / 2, half = clamp((fN / 10) * 70, 24, 76), ax = wx + side * 52;
+        const cTop = proj(ax, midY - 12 - half, 6), cMidU = proj(ax, midY - 12, 6);
+        const cMidD = proj(ax, midY + 12, 6), cBot = proj(ax, midY + 12 + half, 6);
+        c.save();
+        c.globalAlpha = state.rigAlpha * alpha;
+        c.shadowColor = P.cyan; c.shadowBlur = 18;
+        c.strokeStyle = P.cyan; c.fillStyle = P.cyan; c.lineWidth = 5.6 * cMidU.s; c.lineCap = "round";
+        c.beginPath(); c.moveTo(cMidU.x, cMidU.y); c.lineTo(cTop.x, cTop.y); c.stroke();
+        c.beginPath(); c.moveTo(cMidD.x, cMidD.y); c.lineTo(cBot.x, cBot.y); c.stroke();
+        const hd = (tip, tail) => {
+          const a = Math.atan2(tip.y - tail.y, tip.x - tail.x), hl = 17 * tip.s;
+          c.beginPath(); c.moveTo(tip.x, tip.y);
+          c.lineTo(tip.x - Math.cos(a - 0.5) * hl, tip.y - Math.sin(a - 0.5) * hl);
+          c.lineTo(tip.x - Math.cos(a + 0.5) * hl, tip.y - Math.sin(a + 0.5) * hl);
+          c.closePath(); c.fill();
+        };
+        hd(cTop, cMidU); hd(cBot, cMidD);
+        c.restore();
+      };
+      drawArrows3D(xLeft, yCeil, yAPx, state.forceN, -1, state.f1Alpha);
+      drawArrows3D(xRight, yBPx, yMPx, state.forceN, +1, state.f2Alpha);
+    }
+
+    const yokeHalf = Math.max(30, laneHalf + 22);
+    const yL = proj(cx - yokeHalf, yMPx, 8), yR = proj(cx + yokeHalf, yMPx, 8);
+    c.save();
+    c.strokeStyle = "#DCE7F7"; c.lineWidth = 12 * yL.s; c.lineCap = "round";
+    c.beginPath(); c.moveTo(yL.x, yL.y); c.lineTo(yR.x, yR.y); c.stroke();
+    c.strokeStyle = "#2A3954"; c.lineWidth = 7.5 * yL.s; c.stroke();
+    c.restore();
+    if (laneHalf > 10) { drawNode3D(xLeft, yMPx, 6.8, null); drawNode3D(xRight, yMPx, 6.8, null); }
+
+    if (state.isCut && state.cutDone && physT >= SPEC.events.rope_whip && physT < SPEC.events.rope_whip + 1.15) {
+      const mAlpha = (1 - invLerp(SPEC.events.rope_whip, SPEC.events.rope_whip + 1.15, physT)) * 0.65;
+      c.save(); c.globalAlpha = mAlpha; c.strokeStyle = P.cyan; c.lineWidth = 3.2; c.lineCap = "round";
+      for (const ox of [-52, 0, 52]) {
+        const s1 = proj(cx + ox, yMPx + 98, 2), s2 = proj(cx + ox, yMPx + 170, 2);
+        c.beginPath(); c.moveTo(s1.x, s1.y); c.lineTo(s2.x, s2.y); c.stroke();
+      }
+      c.restore();
+    }
+
+    // 3D refractive coral-amber glass mass block
+    const mW = L.mass_w, mH = L.mass_h, mY0 = yMPx + 8;
+    const mTL = proj(cx - mW / 2, mY0, 18), mTR = proj(cx + mW / 2, mY0, 18);
+    const mBR = proj(cx + mW / 2, mY0 + mH, 18), mBL = proj(cx - mW / 2, mY0 + mH, 18);
+    const mTBL = proj(cx - mW / 2, mY0, -22), mTBR = proj(cx + mW / 2, mY0, -22), mBBR = proj(cx + mW / 2, mY0 + mH, -22);
+    c.save();
+    c.beginPath(); c.moveTo(mTL.x, mTL.y); c.lineTo(mTBL.x, mTBL.y); c.lineTo(mTBR.x, mTBR.y); c.lineTo(mTR.x, mTR.y); c.closePath();
+    c.fillStyle = "rgba(255, 178, 148, 0.72)"; c.fill();
+    c.beginPath(); c.moveTo(mTR.x, mTR.y); c.lineTo(mTBR.x, mTBR.y); c.lineTo(mBBR.x, mBBR.y); c.lineTo(mBR.x, mBR.y); c.closePath();
+    c.fillStyle = "rgba(182, 54, 30, 0.85)"; c.fill();
+    c.shadowColor = "rgba(255, 107, 74, 0.55)"; c.shadowBlur = 30;
+    c.beginPath(); c.moveTo(mTL.x, mTL.y); c.lineTo(mTR.x, mTR.y); c.lineTo(mBR.x, mBR.y); c.lineTo(mBL.x, mBL.y); c.closePath();
+    const mg = c.createLinearGradient(mTL.x, mTL.y, mBR.x, mBR.y);
+    mg.addColorStop(0, "#FF9A7D"); mg.addColorStop(0.55, "#FF6B4A"); mg.addColorStop(1, "#C73A20");
+    c.fillStyle = mg; c.fill();
+    c.shadowBlur = 0; c.strokeStyle = "#FFE0D6"; c.lineWidth = 2.4; c.stroke();
+    c.beginPath();
+    c.moveTo(lerp(mTL.x, mTR.x, 0.14), mTL.y + 3); c.lineTo(lerp(mTL.x, mTR.x, 0.36), mTL.y + 3);
+    c.lineTo(lerp(mBL.x, mBR.x, 0.16), mBL.y - 3); c.lineTo(lerp(mBL.x, mBR.x, 0.04), mBL.y - 3);
+    c.closePath(); c.fillStyle = "rgba(255, 255, 255, 0.24)"; c.fill();
+    const mCtr = proj(cx, mY0 + mH * 0.50, 19);
+    c.fillStyle = "#090D16"; c.textAlign = "center"; c.textBaseline = "middle";
+    c.font = `700 ${Math.round(30 * mCtr.s)}px ${SPEC.fonts.editorial}`;
+    c.fillText(`${PHYS.m.toFixed(1)} kg`, mCtr.x, mCtr.y - 11 * mCtr.s);
+    c.font = `600 ${Math.round(21 * mCtr.s)}px ${SPEC.fonts.editorial}`;
+    c.fillStyle = "rgba(9, 13, 22, 0.88)";
+    c.fillText(`${Math.round(PHYS.W)} N`, mCtr.x, mCtr.y + 16 * mCtr.s);
+    c.restore();
+
+    // Volumetric sparks
+    const drawSparks3D = (wx, wy, dt) => {
+      if (dt < 0 || dt > 0.72) return;
+      const p = dt / 0.72, ctr = proj(wx, wy, 10);
+      c.save(); c.globalAlpha = Math.pow(1 - p, 1.5);
+      c.beginPath(); c.arc(ctr.x, ctr.y, (14 + easeOutExpo(p) * 128) * ctr.s, 0, Math.PI * 2);
+      c.strokeStyle = "#FFF1A8"; c.lineWidth = Math.max(1.5, 6.5 * (1 - p)); c.stroke();
+      for (let i = 0; i < 18; i++) {
+        const ang = (i / 18) * Math.PI * 2 + 0.19;
+        const dist = (18 + easeOutCubic(p) * (88 + (i % 4) * 32)) * ctr.s;
+        const len = (18 + (i % 2) * 12) * (1 - p * 0.65) * ctr.s;
+        c.beginPath();
+        c.moveTo(ctr.x + Math.cos(ang) * dist, ctr.y + Math.sin(ang) * dist);
+        c.lineTo(ctr.x + Math.cos(ang) * (dist + len), ctr.y + Math.sin(ang) * (dist + len));
+        c.strokeStyle = i % 3 === 0 ? P.cyan : i % 2 === 0 ? "#FFF4BD" : P.coral;
+        c.lineWidth = 3.4 * ctr.s; c.lineCap = "round"; c.stroke();
+      }
+      c.restore();
+    };
+    const midCutY = yCeil + (PHYS.yA_before + PHYS.yB_before) * 0.5 * scale;
+    if (state.isHook && state.cutDone) drawSparks3D(cx, midCutY, state.cutAge);
+    if (state.isCut && state.cutDone) drawSparks3D(cx, midCutY, state.cutAge);
+
+    const drawScissors3D = (wx, wy, openRad, alpha) => {
+      if (alpha <= 0.02) return;
+      const pt = proj(wx, wy, 20);
+      c.save(); c.translate(pt.x, pt.y); c.scale(pt.s * 1.08, pt.s * 1.08);
+      c.rotate(cam.roll * 0.4); c.globalAlpha = clamp(alpha, 0, 1);
+      const blade = (sign) => {
+        c.save(); c.rotate(sign * openRad);
+        c.beginPath(); c.moveTo(14, -sign * 2); c.lineTo(-58, -sign * 5); c.lineTo(-42, sign * 5); c.lineTo(14, sign * 5); c.closePath();
+        c.fillStyle = sign < 0 ? "#F6F7FB" : "#BCC9DC"; c.fill();
+        c.strokeStyle = "#090D16"; c.lineWidth = 1.6; c.stroke();
+        c.beginPath(); c.moveTo(10, 0); c.lineTo(42, sign * 15);
+        c.strokeStyle = P.yellow; c.lineWidth = 5; c.lineCap = "round"; c.stroke();
+        c.beginPath(); c.arc(54, sign * 20, 12, 0, Math.PI * 2);
+        c.strokeStyle = P.yellow; c.lineWidth = 4.6; c.stroke();
+        c.restore();
+      };
+      blade(-1); blade(1);
+      c.beginPath(); c.arc(0, 0, 4.8, 0, Math.PI * 2);
+      c.fillStyle = "#090D16"; c.fill(); c.strokeStyle = "#F6F7FB"; c.lineWidth = 2; c.stroke();
+      c.restore();
+    };
+    const ev = SPEC.events;
+    if (state.isHook && t >= ev.hook_scissors_in && t <= ev.hook_snip + 0.55) {
+      let sx, ang, sa;
+      if (t < ev.hook_snip) {
+        const p = easeOutCubic(invLerp(ev.hook_scissors_in, ev.hook_snip - 0.12, t));
+        sx = lerp(cx + 210, cx + 48, p);
+        ang = lerp(0.42, 0.02, invLerp(ev.hook_snip - 0.08, ev.hook_snip, t));
+        sa = easeOutCubic(invLerp(ev.hook_scissors_in, ev.hook_scissors_in + 0.14, t));
+      } else {
+        const p = invLerp(ev.hook_snip, ev.hook_snip + 0.55, t);
+        sx = cx + 48 + easeInCubic(p) * 145; ang = 0.02; sa = 1 - p;
+      }
+      drawScissors3D(sx, midCutY, ang, sa);
+    }
+    if (t >= ev.main_scissors_in && t <= ev.main_snip + 0.50) {
+      let sx, ang, sa;
+      if (t < ev.main_snip) {
+        const p = easeOutCubic(invLerp(ev.main_scissors_in, ev.main_snip - 0.20, t));
+        sx = lerp(cx + 225, cx + 48, p);
+        ang = lerp(0.50, 0.02, easeInCubic(invLerp(ev.main_snip - 0.10, ev.main_snip, t)));
+        sa = easeOutCubic(invLerp(ev.main_scissors_in, ev.main_scissors_in + 0.18, t));
+      } else {
+        const p = invLerp(ev.main_snip, ev.main_snip + 0.50, t);
+        sx = cx + 48 + easeInCubic(p) * 165; ang = 0.02; sa = 1 - p;
+      }
+      drawScissors3D(sx, midCutY, ang, sa);
+    }
+
+    c.restore();
+    return proj;
+  }
+
+  // -------------------------------------------------------------------------
+  // v2.1 Borderless Floating Editorial Typography & Leader-Line HUD
+  // ZERO pill boxes · ZERO 4-sided borders · ZERO popup cards!
+  // -------------------------------------------------------------------------
+  function registerBox(id, text, x, y, w, h, alpha = 1) {
+    if (alpha < 0.08) return;
+    currentLabelBoxes.push({
+      id, text: String(text),
+      x: Math.round(x * 10) / 10, y: Math.round(y * 10) / 10,
+      w: Math.round(w * 10) / 10, h: Math.round(h * 10) / 10,
+    });
+  }
+
+  function applyTracking(px) {
+    if ("letterSpacing" in ctx) ctx.letterSpacing = `${px}px`;
+  }
+
+  function drawFeatherScrim(cx, cy, rx, ry, opacity = 0.55) {
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.scale(1, ry / Math.max(rx, 1));
+    const g = ctx.createRadialGradient(0, 0, rx * 0.1, 0, 0, rx);
+    g.addColorStop(0, `rgba(5, 8, 16, ${opacity})`);
+    g.addColorStop(0.55, `rgba(5, 8, 16, ${opacity * 0.42})`);
+    g.addColorStop(1, "rgba(5, 8, 16, 0)");
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(0, 0, rx, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawEditorialText(id, text, cx, cy, fontSize, maxWidth, color, opts = {}) {
+    const {
+      weight = "600", family = SPEC.fonts.editorial, align = "center", baseline = "middle",
+      alpha = 1, tracking = 0.6, glowColor = "rgba(4, 7, 15, 0.92)", glowBlur = 18,
+      feather = false,
+    } = opts;
+    if (alpha <= 0.02 || !text) return null;
+    let size = fontSize;
+    ctx.save();
+    ctx.globalAlpha = clamp(alpha, 0, 1);
+    applyTracking(tracking);
+    ctx.font = `${weight} ${size}px ${family}`;
+    let m = ctx.measureText(text);
+    while (maxWidth && m.width > maxWidth && size > 17) {
+      size -= 1;
+      ctx.font = `${weight} ${size}px ${family}`;
+      m = ctx.measureText(text);
+    }
+    const w = m.width, h = size * 1.12;
+    let bx = align === "center" ? cx - w / 2 : align === "right" ? cx - w : cx;
+    let by = baseline === "middle" ? cy - h / 2 : baseline === "bottom" ? cy - h : cy;
+    ctx.restore();
+
+    if (feather && alpha > 0.1) {
+      drawFeatherScrim(bx + w / 2, by + h / 2, w * 0.72 + 24, h * 1.15 + 14, 0.56 * alpha);
+    }
+
+    ctx.save();
+    ctx.globalAlpha = clamp(alpha, 0, 1);
+    applyTracking(tracking);
+    ctx.font = `${weight} ${size}px ${family}`;
+    ctx.textAlign = align;
+    ctx.textBaseline = baseline;
+    // Crisp dark readability depth + subtle optional luminous bloom (zero box!)
+    ctx.shadowColor = "rgba(4, 7, 15, 0.95)";
+    ctx.shadowBlur = 16;
+    ctx.shadowOffsetY = 2;
+    ctx.fillStyle = color;
+    ctx.fillText(text, cx, cy);
+    if (glowColor && glowColor !== "rgba(4, 7, 15, 0.92)") {
+      ctx.shadowOffsetY = 0;
+      ctx.shadowColor = glowColor;
+      ctx.shadowBlur = glowBlur;
+      ctx.fillText(text, cx, cy);
+    }
+    ctx.restore();
+
+    registerBox(id, text, bx, by, w, h, alpha);
+    return { x: bx, y: by, w, h };
+  }
+
+  // Beat-synced word-by-word Cinema Editorial highlight!
+  function drawWordHighlightLine(id, words, cx, cy, fontSize, maxWidth, t, startT, stepS, opts = {}) {
+    const {
+      weight = "700", family = SPEC.fonts.editorial,
+      activeColor = SPEC.palette.chalk,
+      idleColor = SPEC.palette.chalk_soft,
+      accentWords = {}, // { "word": { color, glow } }
+      alpha = 1, tracking = 0.4,
+    } = opts;
+    if (alpha <= 0.02 || !words.length) return;
+    let size = fontSize;
+    ctx.save();
+    applyTracking(tracking);
+    ctx.font = `${weight} ${size}px ${family}`;
+    const fullStr = words.join(" ");
+    let totalW = ctx.measureText(fullStr).width;
+    while (maxWidth && totalW > maxWidth && size > 20) {
+      size -= 1;
+      ctx.font = `${weight} ${size}px ${family}`;
+      totalW = ctx.measureText(fullStr).width;
+    }
+    const spaceW = ctx.measureText(" ").width;
+    const widths = words.map((wd) => ctx.measureText(wd).width);
+    const sumW = widths.reduce((a, b) => a + b, 0) + spaceW * Math.max(0, words.length - 1);
+    const h = size * 1.14;
+    let curX = cx - sumW / 2;
+
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    for (let i = 0; i < words.length; i++) {
+      const wd = words[i];
+      const wStart = startT + i * stepS;
+      const lift = easeOutCubic(invLerp(wStart - 0.05, wStart + 0.18, t));
+      const cleanKey = wd.toLowerCase().replace(/[^a-z0-9]/g, "");
+      const acc = accentWords[cleanKey];
+      const col = acc ? (lift > 0.2 ? acc.color : idleColor) : (lift > 0.2 ? activeColor : idleColor);
+      ctx.save();
+      ctx.globalAlpha = clamp(alpha * lerp(0.68, 1.0, lift), 0, 1);
+      ctx.shadowColor = "rgba(4, 7, 15, 0.96)";
+      ctx.shadowBlur = 16;
+      ctx.shadowOffsetY = 2;
+      ctx.fillStyle = col;
+      ctx.fillText(wd, curX, cy + (1 - lift) * 2.5);
+      if (acc && lift > 0.2) {
+        ctx.shadowOffsetY = 0;
+        ctx.shadowColor = acc.glow || "rgba(255, 212, 71, 0.55)";
+        ctx.shadowBlur = 22 * lift;
+        ctx.fillText(wd, curX, cy + (1 - lift) * 2.5);
+      }
+      ctx.restore();
+      curX += widths[i] + spaceW;
+    }
+    ctx.restore();
+    registerBox(id, fullStr, cx - sumW / 2, cy - h / 2, sumW, h, alpha);
+  }
+
+  // Borderless editorial callout: glowing anchor dot + thin leader hairline + open text over 1px underline
+  function drawEditorialCallout(id, text, anchorX, anchorY, textX, textY, opts = {}) {
+    const {
+      align = "left", // "left" = text starts at textX extending right; "right" = ends at textX
+      color = SPEC.palette.chalk,
+      accent = SPEC.palette.cyan,
+      fontSize = 24,
+      weight = "600",
+      alpha = 1,
+      showLeader = true,
+      underline = true,
+    } = opts;
+    if (alpha <= 0.02 || !text) return null;
+
+    ctx.save();
+    applyTracking(0.5);
+    ctx.font = `${weight} ${fontSize}px ${SPEC.fonts.editorial}`;
+    const tw = ctx.measureText(text).width;
+    ctx.restore();
+    const h = fontSize * 1.15;
+    const xStart = align === "left" ? textX : textX - tw;
+    const xEnd = xStart + tw;
+    const lineY = textY + h * 0.56;
+
+    // Leader hairline + glowing anchor dot connecting callout to 3D rig object
+    if (showLeader) {
+      const kneeX = align === "left" ? xStart - 10 : xEnd + 10;
+      ctx.save();
+      ctx.globalAlpha = clamp(alpha * 0.90, 0, 1);
+      ctx.strokeStyle = accent;
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.moveTo(anchorX, anchorY);
+      ctx.lineTo(kneeX, lineY);
+      if (underline) ctx.lineTo(align === "left" ? xEnd + 4 : xStart - 4, lineY);
+      ctx.stroke();
+
+      // Glowing anchor dot on 3D object
+      const halo = ctx.createRadialGradient(anchorX, anchorY, 0.5, anchorX, anchorY, 11);
+      halo.addColorStop(0, accent);
+      halo.addColorStop(1, "rgba(0,0,0,0)");
+      ctx.fillStyle = halo;
+      ctx.beginPath(); ctx.arc(anchorX, anchorY, 11, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = "#FFFFFF";
+      ctx.beginPath(); ctx.arc(anchorX, anchorY, 3.6, 0, Math.PI * 2); ctx.fill();
+      ctx.restore();
+    } else if (underline) {
+      ctx.save();
+      ctx.globalAlpha = clamp(alpha * 0.72, 0, 1);
+      const ug = ctx.createLinearGradient(xStart, lineY, xEnd, lineY);
+      if (align === "left") {
+        ug.addColorStop(0, accent); ug.addColorStop(1, "rgba(255,255,255,0)");
+      } else {
+        ug.addColorStop(0, "rgba(255,255,255,0)"); ug.addColorStop(1, accent);
+      }
+      ctx.strokeStyle = ug; ctx.lineWidth = 1.4;
+      ctx.beginPath(); ctx.moveTo(xStart, lineY); ctx.lineTo(xEnd, lineY); ctx.stroke();
+      ctx.restore();
+    }
+
+    drawEditorialText(id, text, textX, textY, fontSize, 260, color, {
+      weight, align, alpha, tracking: 0.5, feather: true,
+      glowColor: accent === SPEC.palette.yellow ? "rgba(255,212,71,0.32)" : "rgba(4,7,15,0.92)",
+    });
+    return { x: xStart, y: textY - h / 2, w: tw, h };
+  }
+
+  // Open fading bottom caption (zero box border!)
+  function drawEditorialFooter(id, text, cx, cy, color, accent, alpha = 1) {
+    if (alpha <= 0.02 || !text) return;
+    ctx.save();
+    ctx.globalAlpha = clamp(alpha * 0.65, 0, 1);
+    const hw = 250;
+    const lg = ctx.createLinearGradient(cx - hw, cy - 26, cx + hw, cy - 26);
+    lg.addColorStop(0, "rgba(255,255,255,0)");
+    lg.addColorStop(0.5, accent);
+    lg.addColorStop(1, "rgba(255,255,255,0)");
+    ctx.strokeStyle = lg;
+    ctx.lineWidth = 1.3;
+    ctx.beginPath(); ctx.moveTo(cx - hw, cy - 26); ctx.lineTo(cx + hw, cy - 26); ctx.stroke();
+    ctx.restore();
+
+    drawEditorialText(id, text, cx, cy, 24, 800, color, {
+      weight: "600", alpha, tracking: 0.55, feather: true,
+    });
+  }
+
+  function drawFadingRule(cx, cy, halfW, cStart, cEnd, alpha = 1) {
+    ctx.save();
+    ctx.globalAlpha = clamp(alpha, 0, 1);
+    const g = ctx.createLinearGradient(cx - halfW, cy, cx + halfW, cy);
+    g.addColorStop(0, "rgba(255,255,255,0)");
+    g.addColorStop(0.28, cStart);
+    g.addColorStop(0.72, cEnd);
+    g.addColorStop(1, "rgba(255,255,255,0)");
+    ctx.strokeStyle = g;
+    ctx.lineWidth = 1.6;
+    ctx.beginPath(); ctx.moveTo(cx - halfW, cy); ctx.lineTo(cx + halfW, cy); ctx.stroke();
+    ctx.restore();
+  }
+
+  // -------------------------------------------------------------------------
+  // Main Render Pipeline (v2.1)
+  // -------------------------------------------------------------------------
+  function computePhysicsState(t, physT) {
+    const ev = SPEC.events, P = SPEC.palette;
+    const isHook = t < 3.2, isSetup = t >= 3.2 && t < 8.2;
+    const isXray = t >= 8.2 && t < 14.66, isCut = t >= 14.66 && t < 21.5;
+    const isProof = t >= 21.5 && t < 26.8, isClose = t >= 26.8;
+    const closeFade = isClose ? easeOutCubic(invLerp(26.8, 27.45, t)) : 0;
+
+    let sep = 0, cutDone = false, cutAge = -1;
+    let yA = PHYS.yA_before, yB = PHYS.yB_before, yM = PHYS.yM_before;
+    let bowScale = 1.0, vibPx = 0, forceN = PHYS.F_before;
+    let spring1Color = P.chalk, spring2Color = P.chalk, spring1Glow = 0, spring2Glow = 0;
+    let slackHighlight = 0, cutHighlight = 0, forceAlpha = 0, f1Alpha = 0, f2Alpha = 0;
+
+    if (isHook) {
+      cutHighlight = 0.78 + 0.22 * Math.sin(t * 7.5);
+      if (t >= ev.hook_snip) {
+        cutDone = true; cutAge = Math.max(0, t - ev.hook_snip);
+        const p = easeOutCubic(invLerp(0, 0.42, cutAge));
+        const bounce = -0.14 * Math.exp(-cutAge * 5.0) * Math.sin(cutAge * 13.0);
+        sep = p;
+        yM = lerp(PHYS.yM_before, PHYS.yM_after, p) + bounce * p;
+        yA = lerp(PHYS.yA_before, PHYS.yA_after, p) + bounce * 0.5 * p;
+        yB = lerp(PHYS.yB_before, PHYS.yB_after, p);
+        bowScale = Math.max(0, 1 - easeOutCubic(invLerp(0, 0.16, cutAge)));
+        vibPx = Math.exp(-cutAge * 6.5) * Math.sin(cutAge * 46) * 18;
+        forceN = PHYS.F_after; spring1Color = P.cyan; spring2Color = P.cyan; spring1Glow = 14; spring2Glow = 14;
+      }
+    } else if (isSetup) {
+      const rw = easeOutCubic(invLerp(3.20, 3.65, t));
+      sep = 1 - rw; yM = lerp(PHYS.yM_after, PHYS.yM_before, rw); yA = lerp(PHYS.yA_after, PHYS.yA_before, rw); yB = lerp(PHYS.yB_after, PHYS.yB_before, rw);
+      bowScale = rw;
+      if (t >= ev.pop_spring1) { spring1Color = P.cyan; spring1Glow = 14; }
+      if (t >= ev.pop_spring2) { spring2Color = P.cyan; spring2Glow = 14; }
+      if (t >= ev.pop_slack) slackHighlight = easeOutCubic(invLerp(ev.pop_slack, ev.pop_slack + 0.35, t));
+      cutHighlight = t >= ev.pop_cutme ? 0.9 + 0.1 * Math.sin(t * 10) : 0.4;
+    } else if (isXray) {
+      spring1Color = P.cyan; spring2Color = P.cyan;
+      spring1Glow = 20 + Math.sin(t * 4) * 4; spring2Glow = 20 + Math.sin(t * 4 + 1) * 4;
+      cutHighlight = 0.65 + 0.35 * Math.sin(t * 9);
+      forceAlpha = 1;
+      f1Alpha = easeOutCubic(invLerp(ev.force_top, ev.force_top + 0.30, t));
+      f2Alpha = easeOutCubic(invLerp(ev.force_bottom, ev.force_bottom + 0.30, t));
+    } else if (isCut) {
+      spring1Color = P.cyan; spring2Color = P.cyan; spring1Glow = 20; spring2Glow = 20;
+      forceAlpha = 1; f1Alpha = 1; f2Alpha = 1;
+      if (t < ev.main_snip) { cutHighlight = 1.0; }
+      else {
+        cutDone = true; cutAge = Math.max(0, t - ev.main_snip);
+        const dtWhip = ev.rope_whip - ev.main_snip;
+        if (cutAge < dtWhip) {
+          const fd = cutAge / dtWhip;
+          yM = PHYS.yM_before + 0.11 * fd * fd; yA = PHYS.yA_before - 0.12 * fd; yB = PHYS.yB_before + 0.14 * fd;
+          bowScale = Math.max(0.05, 1 - fd * 0.92); sep = 0.08 * fd;
+        } else {
+          const ta = cutAge - dtWhip;
+          sep = easeInOutCubic(invLerp(0.0, 0.92, ta)); bowScale = 0;
+          vibPx = Math.exp(-ta * 4.2) * Math.sin(ta * 34) * 24;
+          const disp = 0.36 * Math.exp(-0.88 * ta) * Math.cos(4.15 * ta);
+          yM = PHYS.yM_after + disp; yB = PHYS.Ls;
+          yA = ta < 0.08 ? lerp(PHYS.yA_before - 0.12, yM - PHYS.Ls, ta / 0.08) : yM - PHYS.Ls;
+          forceN = ta < 0.08 ? PHYS.F_before : PHYS.F_after;
+        }
+      }
+    } else {
+      cutDone = true; sep = 1; bowScale = 0;
+      yA = PHYS.yA_after; yB = PHYS.yB_after; yM = PHYS.yM_after; forceN = PHYS.F_after;
+      spring1Color = P.cyan; spring2Color = P.cyan; spring1Glow = 15; spring2Glow = 15;
+    }
+
+    const showGhostBaseline = (isCut && cutDone && t >= ev.rope_whip + 0.15) || isProof || isClose;
+    const ghostAlpha = isCut ? easeOutCubic(invLerp(ev.rope_whip + 0.15, ev.rope_whip + 0.6, t)) * 0.85 : 0.92;
+    void physT;
+    return {
+      isHook, isSetup, isXray, isCut, isProof, isClose, closeFade,
+      rigAlpha: lerp(1, 0.24, closeFade),
+      sep, cutDone, cutAge, yA, yB, yM, bowScale, vibPx, forceN,
+      spring1Color, spring2Color, spring1Glow, spring2Glow,
+      slackHighlight, cutHighlight, forceAlpha, f1Alpha, f2Alpha,
+      showGhostBaseline, ghostAlpha,
+    };
+  }
+
+  function renderSpringParadox3D(t) {
+    const hs = computeHitStop(t);
+    const cam = evalRawCamera(t);
+    const prevCam = evalRawCamera(Math.max(0, t - 0.022));
+    const camSpeed = Math.hypot(cam.x - prevCam.x, cam.y - prevCam.y, (cam.z - prevCam.z) * 0.65);
+    const shakeX = hs.shakeMag > 0.2 ? Math.sin(t * 173.3) * hs.shakeMag : 0;
+    const shakeY = hs.shakeMag > 0.2 ? Math.cos(t * 139.7) * hs.shakeMag : 0;
+    const state = computePhysicsState(t, hs.physT);
+
+    drawCosmicBackground(t, cam, state.closeFade);
+
+    let proj = null;
+    if (camSpeed > 18) {
+      const taps = 4;
+      for (let i = taps; i >= 0; i--) {
+        const frac = i / taps;
+        const tapCam = {
+          x: lerp(cam.x, prevCam.x, frac * 0.85), y: lerp(cam.y, prevCam.y, frac * 0.85), z: lerp(cam.z, prevCam.z, frac * 0.85),
+          tiltX: lerp(cam.tiltX, prevCam.tiltX, frac * 0.85), tiltY: lerp(cam.tiltY, prevCam.tiltY, frac * 0.85),
+          roll: lerp(cam.roll, prevCam.roll, frac * 0.85), dof: cam.dof,
+        };
+        const p = renderWorldToContext(wctx, t, hs.physT, tapCam, shakeX, shakeY, state);
+        if (i === 0) proj = p;
+        ctx.save(); ctx.globalAlpha = i === 0 ? 1.0 : lerp(0.18, 0.08, frac); ctx.drawImage(worldCanvas, 0, 0); ctx.restore();
+      }
+    } else {
+      proj = renderWorldToContext(wctx, t, hs.physT, cam, shakeX, shakeY, state);
+      ctx.drawImage(worldCanvas, 0, 0);
+    }
+
+    if (hs.chroma > 0.8) {
+      fctx.clearRect(0, 0, 1080, 1920);
+      fctx.drawImage(worldCanvas, 0, 0);
+      ctx.save(); ctx.globalCompositeOperation = "screen"; ctx.globalAlpha = clamp(hs.chroma / 32, 0.08, 0.28);
+      ctx.drawImage(fxCanvas, hs.chroma, 0); ctx.drawImage(fxCanvas, -hs.chroma, 0); ctx.restore();
+    }
+
+    // Soft top readability gradient scrim (edge-less, zero box!)
+    const topScrim = ctx.createLinearGradient(0, 140, 0, 415);
+    topScrim.addColorStop(0, "rgba(6, 9, 18, 0.84)");
+    topScrim.addColorStop(0.60, "rgba(6, 9, 18, 0.52)");
+    topScrim.addColorStop(1, "rgba(6, 9, 18, 0.0)");
+    ctx.fillStyle = topScrim;
+    ctx.fillRect(0, 0, 1080, 415);
+
+    // Subtle top progress hairline strictly inside safe zone (y = 177)
+    const sz = SPEC.safe_zone, px = sz.x_min + 14, pw = sz.x_max - sz.x_min - 28, py = sz.y_min + 12;
+    const frac = clamp(t / SPEC.meta.duration_s, 0, 1);
+    ctx.save();
+    roundRectOn(ctx, px, py, pw, 3, 1.5);
+    ctx.fillStyle = "rgba(166, 184, 206, 0.22)"; ctx.fill();
+    if (frac > 0.002) {
+      roundRectOn(ctx, px, py, Math.max(6, pw * frac), 3, 1.5);
+      const pg = ctx.createLinearGradient(px, py, px + pw, py);
+      pg.addColorStop(0, SPEC.palette.cyan); pg.addColorStop(0.55, SPEC.palette.yellow); pg.addColorStop(1, SPEC.palette.coral);
+      ctx.fillStyle = pg; ctx.fill();
+    }
+    ctx.restore();
+
+    // -----------------------------------------------------------------------
+    // BORDERLESS FLOATING EDITORIAL HUD (Zero pill boxes, Zero popup cards!)
+    // -----------------------------------------------------------------------
+    const ev = SPEC.events, C = SPEC.copy, P = SPEC.palette, L = SPEC.rig_layout;
+    const ucx = L.ui_center_x, yCeil = L.ceiling_y, scale = L.scale_px_per_m;
+    const midCutPt = proj(L.center_x, yCeil + (PHYS.yA_before + PHYS.yB_before) * 0.5 * scale, 4);
+    const s1Pt = proj(L.center_x - 20, yCeil + 0.70 * scale, 6);
+    const s2Pt = proj(L.center_x + 20, yCeil + 2.20 * scale, 6);
+    const slackRPt = proj(L.center_x + PHYS.bow_m * scale * 0.92, yCeil + 0.75 * scale, 6);
+    const slackLPt = proj(L.center_x - PHYS.bow_m * scale * 0.92, yCeil + 2.15 * scale, 6);
+
+    if (state.isHook) {
+      drawWordHighlightLine("hdr_l1", C.hook_line1.split(" "), ucx, 228, 58, 810, t, 0.0, 0.14, {
+        weight: "700", activeColor: P.chalk, idleColor: P.chalk_soft,
+      });
+      drawWordHighlightLine("hdr_l2", C.hook_line2.split(" "), ucx, 306, 62, 810, t, 0.36, 0.16, {
+        weight: "700", activeColor: P.chalk, idleColor: P.chalk_soft,
+        accentWords: {
+          jumps: { color: P.yellow, glow: "rgba(255,212,71,0.52)" },
+          up: { color: P.yellow, glow: "rgba(255,212,71,0.52)" },
+        },
+      });
+      if (t < ev.hook_scissors_in - 0.06) {
+        const pa = 1 - invLerp(ev.hook_scissors_in - 0.26, ev.hook_scissors_in - 0.06, t);
+        const cy = clamp(midCutPt.y, 470, 1260);
+        drawEditorialCallout("hook_wait", C.hook_callout, clamp(midCutPt.x + 14, 240, 650), midCutPt.y, 690, cy - 8, {
+          align: "left", color: P.yellow, accent: P.yellow, fontSize: 22, alpha: pa,
+        });
+      }
+    } else if (state.isSetup) {
+      const ha = easeOutCubic(invLerp(3.2, 3.55, t));
+      drawEditorialText("hdr_l1", C.setup_eyebrow, ucx, 222, 23, 800, P.cyan, { weight: "600", alpha: ha, tracking: 3.8 });
+      drawEditorialText("hdr_l2", C.setup_line2, ucx, 282, 50, 810, P.chalk, { weight: "700", alpha: ha, tracking: 0.4 });
+      drawEditorialFooter("bot_setup", C.setup_bottom, ucx, 1480, P.chalk, "rgba(166,184,206,0.65)", ha);
+
+      if (t >= ev.pop_spring1) {
+        const a = easeOutCubic(invLerp(ev.pop_spring1, ev.pop_spring1 + 0.25, t));
+        drawEditorialCallout("lbl_s1", "Spring 1", s1Pt.x - 16, s1Pt.y, 294, 646, {
+          align: "right", color: P.cyan, accent: P.cyan, fontSize: 23, alpha: a,
+        });
+      }
+      if (t >= ev.pop_spring2) {
+        const a = easeOutCubic(invLerp(ev.pop_spring2, ev.pop_spring2 + 0.25, t));
+        drawEditorialCallout("lbl_s2", "Spring 2", s2Pt.x + 16, s2Pt.y, 704, 1110, {
+          align: "left", color: P.cyan, accent: P.cyan, fontSize: 23, alpha: a,
+        });
+      }
+      if (t >= ev.pop_slack) {
+        const a = easeOutCubic(invLerp(ev.pop_slack, ev.pop_slack + 0.25, t));
+        drawEditorialCallout("lbl_slack_r", C.setup_slack_callout, slackRPt.x, slackRPt.y, 704, 646, {
+          align: "left", color: P.chalk, accent: "rgba(246,247,251,0.7)", fontSize: 22, alpha: a,
+        });
+        drawEditorialCallout("lbl_slack_l", C.setup_slack_callout, slackLPt.x, slackLPt.y, 294, 1110, {
+          align: "right", color: P.chalk, accent: "rgba(246,247,251,0.7)", fontSize: 22, alpha: a,
+        });
+      }
+      if (t >= ev.pop_cutme) {
+        const a = easeOutCubic(invLerp(ev.pop_cutme, ev.pop_cutme + 0.22, t));
+        drawEditorialCallout("lbl_cutme", C.setup_cut_callout, clamp(midCutPt.x + 12, 240, 670), midCutPt.y, 704, 882, {
+          align: "left", color: P.yellow, accent: P.yellow, fontSize: 29, weight: "700", alpha: a,
+        });
+      }
+    } else if (state.isXray || (state.isCut && t < ev.main_snip)) {
+      drawEditorialText("hdr_l1", C.xray_eyebrow, ucx, 222, 23, 800, P.cyan, { weight: "600", tracking: 3.8 });
+      drawWordHighlightLine("hdr_l2", C.xray_line2.split(" "), ucx, 282, 50, 810, t, 8.20, 0.14, {
+        weight: "700", activeColor: P.chalk, idleColor: P.chalk_soft,
+        accentWords: { "10": { color: P.cyan, glow: "rgba(56,232,255,0.48)" }, n: { color: P.cyan, glow: "rgba(56,232,255,0.48)" } },
+      });
+
+      if (t >= ev.force_top) {
+        const a = easeOutCubic(invLerp(ev.force_top, ev.force_top + 0.25, t));
+        drawEditorialCallout("f_top", "10 N  ·  1.40 m", clamp(s1Pt.x - 42, 340, 560), s1Pt.y, 310, 668, {
+          align: "right", color: P.cyan, accent: P.cyan, fontSize: 25, weight: "700", alpha: a,
+        });
+      }
+      if (t >= ev.force_bottom) {
+        const a = easeOutCubic(invLerp(ev.force_bottom, ev.force_bottom + 0.25, t));
+        drawEditorialCallout("f_bot", "10 N  ·  1.40 m", clamp(s2Pt.x + 42, 460, 680), s2Pt.y, 692, 1106, {
+          align: "left", color: P.cyan, accent: P.cyan, fontSize: 25, weight: "700", alpha: a,
+        });
+      }
+      if (t >= ev.series_pill) {
+        const a = easeOutCubic(invLerp(ev.series_pill, ev.series_pill + 0.30, t));
+        drawEditorialFooter("bot_xray", C.xray_bottom, ucx, 1480, P.chalk, P.cyan, a);
+      }
+    } else if (state.isCut) {
+      drawEditorialText("hdr_l1", C.cut_eyebrow, ucx, 222, 23, 800, P.yellow, { weight: "600", tracking: 3.6 });
+      drawWordHighlightLine("hdr_l2", C.cut_line2.split(" "), ucx, 282, 50, 810, t, ev.main_snip, 0.14, {
+        weight: "700", activeColor: P.chalk, idleColor: P.chalk_soft,
+        accentWords: {
+          higher: { color: P.yellow, glow: "rgba(255,212,71,0.48)" },
+          lift: { color: P.yellow, glow: "rgba(255,212,71,0.48)" },
+        },
+      });
+
+      const laneHalf = L.lane_half_px * state.sep;
+      const pFL = proj(L.center_x - laneHalf - 34, yCeil + state.yA * 0.5 * scale, 6);
+      const pFR = proj(L.center_x + laneHalf + 34, yCeil + (state.yB + state.yM) * 0.5 * scale, 6);
+      const fText = `${Math.round(state.forceN)} N`;
+      drawEditorialCallout("f_cut_l", fText, clamp(pFL.x, 300, 480), clamp(pFL.y, 480, 960), 270, 646, {
+        align: "right", color: P.cyan, accent: P.cyan, fontSize: 32, weight: "700",
+      });
+      drawEditorialCallout("f_cut_r", fText, clamp(pFR.x, 540, 720), clamp(pFR.y, 820, 1280), 734, 1106, {
+        align: "left", color: P.cyan, accent: P.cyan, fontSize: 32, weight: "700",
+      });
+      if (t >= ev.rope_whip + 0.35) {
+        const a = easeOutCubic(invLerp(ev.rope_whip + 0.35, ev.rope_whip + 0.70, t));
+        drawEditorialFooter("bot_cut", C.cut_bottom, ucx, 1480, P.yellow, P.yellow, a);
+      }
+    } else if (state.isProof) {
+      const ha = easeOutCubic(invLerp(ev.proof_start, ev.proof_start + 0.30, t));
+      drawEditorialText("hdr_l1", C.proof_eyebrow, ucx, 222, 23, 800, P.cyan, { weight: "600", alpha: ha, tracking: 3.8 });
+      drawEditorialText("hdr_l2", C.proof_line2, ucx, 282, 52, 810, P.yellow, {
+        weight: "700", alpha: ha, tracking: 0.4, glowColor: "rgba(255,212,71,0.38)", glowBlur: 20,
+      });
+
+      const pL = proj(L.center_x - L.lane_half_px - 28, yCeil + PHYS.yA_after * 0.5 * scale, 4);
+      const pR = proj(L.center_x + L.lane_half_px + 28, yCeil + (PHYS.yB_after + PHYS.yM_after) * 0.5 * scale, 4);
+      drawEditorialCallout("len_l", "0.90 m  ·  5 N", pL.x, pL.y, 288, 606, {
+        align: "right", color: P.cyan, accent: P.cyan, fontSize: 22, alpha: ha,
+      });
+      drawEditorialCallout("len_r", "0.90 m  ·  5 N", pR.x, pR.y, 704, 1076, {
+        align: "left", color: P.cyan, accent: P.cyan, fontSize: 22, alpha: ha,
+      });
+
+      const yAfterPt = proj(682, yCeil + PHYS.yM_after * scale, -6);
+      const yBeforePt = proj(682, yCeil + PHYS.yM_before * scale, -6);
+      drawEditorialCallout("lbl_after", C.proof_after_label, yAfterPt.x, yAfterPt.y, 708, clamp(yAfterPt.y - 30, 1140, 1260), {
+        align: "left", color: P.yellow, accent: P.yellow, fontSize: 22, weight: "700", alpha: ha,
+      });
+      drawEditorialCallout("lbl_before", C.proof_before_label, yBeforePt.x, yBeforePt.y, 708, clamp(yBeforePt.y + 34, 1300, 1410), {
+        align: "left", color: P.slate, accent: P.slate, fontSize: 22, weight: "600", alpha: ha,
+      });
+
+      // BORDERLESS floating "+25 cm / higher than before" right inside open parallel center space!
+      if (t >= ev.proof_badge) {
+        const bp = invLerp(ev.proof_badge, ev.proof_badge + 0.34, t);
+        const ba = easeOutCubic(bp);
+        drawFeatherScrim(L.center_x, 846, 175, 92, 0.45 * ba);
+        drawEditorialText("proof_num", `+${PHYS.delta_cm} cm`, L.center_x, 826, 74, 240, P.yellow, {
+          weight: "700", alpha: ba, tracking: -0.5, glowColor: "rgba(255,212,71,0.62)", glowBlur: 32,
+        });
+        drawFadingRule(L.center_x, 868, 86, P.yellow, P.cyan, ba * 0.85);
+        drawEditorialText("proof_sub", C.proof_delta_sub, L.center_x, 892, 22, 240, P.chalk, {
+          weight: "600", alpha: ba, tracking: 1.0,
+        });
+      }
+
+      if (t >= ev.twist_tag) {
+        const ta = easeOutCubic(invLerp(ev.twist_tag, ev.twist_tag + 0.35, t));
+        drawEditorialFooter("bot_twist", C.proof_bottom, ucx, 1480, P.chalk, P.cyan, ta);
+      }
+    } else if (state.isClose) {
+      // BORDERLESS floating Cinema Editorial closing question — NO card box, NO borders!
+      const qa = easeOutCubic(invLerp(ev.close_start, ev.close_start + 0.55, t));
+      drawFeatherScrim(ucx, 860, 480, 320, 0.72 * qa);
+
+      drawFadingRule(ucx, 690, 180, P.cyan, P.yellow, qa * 0.88);
+      drawEditorialText("close_l1", C.close_line1, ucx, 760, 46, 780, P.chalk, {
+        weight: "600", alpha: qa, tracking: 0.4,
+      });
+      drawWordHighlightLine("close_l2a", C.close_line2a.split(" "), ucx, 848, 60, 800, t, ev.close_start + 0.35, 0.14, {
+        weight: "700", activeColor: P.chalk, idleColor: P.chalk_soft, alpha: qa,
+        accentWords: { energy: { color: P.yellow, glow: "rgba(255,212,71,0.68)" } },
+      });
+      drawEditorialText("close_l2b", C.close_line2b, ucx, 928, 62, 780, P.yellow, {
+        weight: "700", alpha: qa, tracking: 0.3, glowColor: "rgba(255,212,71,0.48)", glowBlur: 26,
+      });
+      drawFadingRule(ucx, 998, 180, P.yellow, P.cyan, qa * 0.82);
+
+      if (t >= ev.close_question) {
+        const pa = easeOutCubic(invLerp(ev.close_question, ev.close_question + 0.40, t));
+        drawEditorialText("close_prompt", C.close_prompt, ucx, 1058, 24, 520, P.cyan, {
+          weight: "600", alpha: pa, tracking: 2.2, glowColor: "rgba(56,232,255,0.35)", glowBlur: 16,
+        });
+      }
+      drawEditorialText("close_handle", C.handle_tag, ucx, 1480, 28, 500, P.slate, {
+        weight: "600", alpha: qa * 0.96, tracking: 1.4,
+      });
+    }
+
+    if (hs.flash > 0.008) {
+      ctx.save(); ctx.globalAlpha = hs.flash; ctx.fillStyle = "#FFF5D1"; ctx.fillRect(0, 0, 1080, 1920); ctx.restore();
+    }
+
+    const vig = ctx.createRadialGradient(540, 960, 480, 540, 960, 1180);
+    vig.addColorStop(0, "rgba(0,0,0,0)");
+    vig.addColorStop(1, "rgba(2,4,10,0.48)");
+    ctx.fillStyle = vig;
+    ctx.fillRect(0, 0, 1080, 1920);
+  }
+
+  window.SCENE_ENGINES = { spring_paradox_3d: renderSpringParadox3D };
+
+  // Expose v2.1 shared cosmic/camera/editorial primitives for modular engines_extra.js
+  window.WWP_SHARED = {
+    W: 1080, H: 1920,
+    get ctx() { return ctx; },
+    get worldCanvas() { return worldCanvas; },
+    get wctx() { return wctx; },
+    get fxCanvas() { return fxCanvas; },
+    get fctx() { return fctx; },
+    get spec() { return SPEC; },
+    get beats() { return BEATS; },
+    clamp, lerp, invLerp, easeOutCubic, easeInOutCubic,
+    drawCosmicBackground, makeProjector, roundRectOn,
+    drawFeatherScrim, drawEditorialText, drawWordHighlightLine,
+    drawEditorialCallout, drawEditorialFooter, drawFadingRule, registerBox,
+  };
+
+  window.loadEpisode = async (spec, beats = null, assetBaseUrl = "") => {
+    SPEC = spec; BEATS = beats;
+    PHYS = (spec.engine === "spring_paradox_3d" && spec.physics && spec.physics.spring_k_n_m)
+      ? derivePhysics(spec.physics)
+      : { ...(spec.physics || {}), engine: spec.engine };
+    canvas.width = worldCanvas.width = fxCanvas.width = spec.meta.width;
+    canvas.height = worldCanvas.height = fxCanvas.height = spec.meta.height;
+    const a = spec.assets || {};
+    const toUrl = (p) => (!p ? "" : (assetBaseUrl ? assetBaseUrl + p : p));
+    await Promise.all([
+      loadAssetImage("nebula", toUrl(a.cosmic_nebula_far)),
+      loadAssetImage("dust", toUrl(a.cosmic_dust_mid)),
+    ]);
+    return { phys: PHYS, assets: { nebula: ASSETS.nebula.ready, dust: ASSETS.dust.ready } };
+  };
+
+  window.renderAtTime = (t) => {
+    if (!SPEC) throw new Error("Call window.loadEpisode(spec, beats) first.");
+    currentLabelBoxes = [];
+    const fn = window.SCENE_ENGINES[SPEC.engine];
+    if (!fn) throw new Error(`Unknown engine: ${SPEC.engine}`);
+    fn(clamp(t, 0, SPEC.meta.duration_s));
+    return true;
+  };
+
+  window.getLabelBoxes = () => currentLabelBoxes.slice();
+  window.getSafeZone = () => (SPEC ? { ...SPEC.safe_zone } : null);
+  window.getDerivedPhysics = () => (PHYS ? { ...PHYS } : null);
+  window.getAssetStatus = () => ({ nebula: ASSETS.nebula.ready, dust: ASSETS.dust.ready });
+  window.episodeReady = document.fonts ? document.fonts.ready : Promise.resolve();
+})();
+</script>
+<script src="engines_extra.js"></script>
+</body>
+</html>

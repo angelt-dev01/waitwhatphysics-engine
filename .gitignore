@@ -1,0 +1,9 @@
+.env
+.env.*
+__pycache__/
+*.pyc
+out/
+build/
+*.mp4
+*.wav
+*.bak
