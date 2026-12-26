@@ -87,8 +87,99 @@ def load_used_log(path: Path | None = None) -> dict[str, Any]:
     return json.loads(target.read_text(encoding="utf-8"))
 
 
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest().lower()
+
+
 def get_used_ids(used_log: dict[str, Any]) -> set[str]:
     return {str(row.get("episode_id", "")).strip() for row in used_log.get("used", []) if row.get("episode_id")}
+
+
+def get_used_video_sha256s(used_log: dict[str, Any]) -> set[str]:
+    out: set[str] = set()
+    for row in used_log.get("used", []):
+        if not isinstance(row, dict):
+            continue
+        digest = str(row.get("mp4_sha256") or row.get("video_sha256") or "").strip().lower()
+        if re.fullmatch(r"[0-9a-f]{64}", digest):
+            out.add(digest)
+    return out
+
+
+STALE_BUILD_ARTIFACTS = (
+    "final_short_master_9x16.mp4",
+    "video_only_v2_1.mp4",
+    "collision_report.json",
+    "collision_report_v2_1.json",
+    "render_metrics.json",
+    "render_metrics_v2_1.json",
+    "short_hook_thumbnail.jpg",
+    "contact_sheet_v2_1.png",
+    "safezone_check_v2_1.png",
+    "upload_receipt.json",
+)
+
+
+def purge_stale_build_artifacts(build_dir: Path | None = None) -> list[str]:
+    """Delete rendered/report build artifacts so a prior episode's MP4 or QA can never leak into a new episode."""
+    target = BUILD_DIR if build_dir is None else build_dir
+    removed: list[str] = []
+    if not target.exists():
+        return removed
+    for name in STALE_BUILD_ARTIFACTS:
+        p = target / name
+        if p.is_file():
+            p.unlink()
+            removed.append(name)
+    return removed
+
+
+def verify_build_matches_active(build_dir: Path | None = None, used_log_path: Path | None = None) -> tuple[bool, str, dict[str, Any]]:
+    """Fail-closed check: active episode_id, reports, MP4 sha256, QA gates, and non-duplicate video hash."""
+    bdir = BUILD_DIR if build_dir is None else build_dir
+    try:
+        active = json.loads((bdir / "active_episode.json").read_text(encoding="utf-8"))
+        manifest = json.loads((bdir / "render_manifest.json").read_text(encoding="utf-8"))
+        meta = json.loads((bdir / "viral_metadata.json").read_text(encoding="utf-8"))
+        col = json.loads((bdir / "collision_report.json").read_text(encoding="utf-8"))
+        met = json.loads((bdir / "render_metrics.json").read_text(encoding="utf-8"))
+    except Exception as exc:
+        return False, f"missing_or_unreadable_build_artifact:{exc}", {}
+
+    master = bdir / "final_short_master_9x16.mp4"
+    if not master.is_file():
+        return False, "missing_master_mp4", {}
+
+    ep_id = str(active.get("episode_id", "")).strip()
+    if not ep_id:
+        return False, "missing_active_episode_id", {}
+    for label, obj in (("render_manifest", manifest), ("viral_metadata", meta), ("collision_report", col), ("render_metrics", met)):
+        got_id = str(obj.get("episode_id", "")).strip()
+        if got_id != ep_id:
+            return False, f"episode_id_mismatch:{label}={got_id}!=active={ep_id}", {"episode_id": ep_id}
+
+    actual_sha = sha256_file(master)
+    for label, obj in (("render_manifest", manifest), ("collision_report", col), ("render_metrics", met)):
+        got_sha = str(obj.get("mp4_sha256", "")).strip().lower()
+        if not got_sha or got_sha != actual_sha:
+            return False, f"mp4_sha256_mismatch:{label}={got_sha[:12]}!=actual={actual_sha[:12]}", {"episode_id": ep_id, "mp4_sha256": actual_sha}
+
+    used_log = load_used_log(used_log_path)
+    if ep_id in get_used_ids(used_log):
+        return False, f"episode_already_used:{ep_id}", {"episode_id": ep_id, "mp4_sha256": actual_sha}
+    if actual_sha in get_used_video_sha256s(used_log):
+        return False, f"duplicate_video_sha256:{actual_sha}", {"episode_id": ep_id, "mp4_sha256": actual_sha}
+
+    if int(col.get("overlap_count", 1)) != 0 or int(col.get("safezone_violation_count", 1)) != 0:
+        return False, f"collision_or_safezone_violation:{col.get('overlap_count')}/{col.get('safezone_violation_count')}", {"episode_id": ep_id}
+    dur = float(col.get("duration_s", 0.0))
+    if not (28.0 <= dur <= 38.0):
+        return False, f"duration_out_of_range:{dur}", {"episode_id": ep_id}
+    return True, "ok", {"episode_id": ep_id, "mp4_sha256": actual_sha, "duration_s": dur, "overlaps": 0, "safezone_violations": 0}
 
 
 def load_queue(path: Path | None = None) -> dict[str, Any]:
@@ -500,6 +591,22 @@ def cmd_prepare_build(episode_id: str = "", ensure_min_n: int = 2, no_autogen: b
     spec = json.loads(spec_path.read_text(encoding="utf-8"))
 
     BUILD_DIR.mkdir(parents=True, exist_ok=True)
+    prior_ep_id = ""
+    active_file = BUILD_DIR / "active_episode.json"
+    if active_file.is_file():
+        try:
+            prior_ep_id = str(json.loads(active_file.read_text(encoding="utf-8")).get("episode_id", "")).strip()
+        except Exception:
+            prior_ep_id = ""
+
+    prerender_rel = str(entry.get("prerendered_mp4") or "").strip()
+    prerender = (ROOT / prerender_rel) if prerender_rel else None
+    has_prerender = bool(prerender and prerender.is_file())
+    purged_files: list[str] = []
+    # Always purge stale MP4/reports when switching episode_id OR when episode needs a fresh render.
+    if prior_ep_id != ep_id or not has_prerender:
+        purged_files = purge_stale_build_artifacts(BUILD_DIR)
+
     pub = spec.get("publish", {})
     title = str(pub.get("short_title") or spec["meta"]["title"]).strip()
     desc = str(pub.get("description") or f"{spec['meta']['topic']} — {spec['copy'].get('close_line2a', '')} {spec['copy'].get('close_line2b', '')}").strip()
@@ -521,33 +628,55 @@ def cmd_prepare_build(episode_id: str = "", ensure_min_n: int = 2, no_autogen: b
         "engine": spec["engine"],
         "short_only": True,
         "duration_s": float(spec["meta"]["duration_s"]),
+        "mp4_sha256": "",
+        "rendered": False,
         "prepared_at": _utc_now(),
     }
     _atomic_write_json(BUILD_DIR / "viral_metadata.json", meta)
     _atomic_write_json(BUILD_DIR / "render_manifest.json", manifest)
     _atomic_write_json(BUILD_DIR / "active_episode.json", {"episode_id": ep_id, "entry": entry, "spec_path": str(spec_path)})
 
-    # Reuse prerendered Ep01 v2.1 MP4 if present and valid!
-    prerender = (ROOT / entry["prerendered_mp4"]) if entry.get("prerendered_mp4") else None
     master_mp4 = BUILD_DIR / "final_short_master_9x16.mp4"
     copied_prerender = False
-    if prerender and prerender.is_file():
+    mp4_sha = ""
+    if has_prerender and prerender is not None:
+        candidate_sha = sha256_file(prerender)
+        if candidate_sha in get_used_video_sha256s(used):
+            print(json.dumps({
+                "ok": False,
+                "error": f"duplicate_video_sha256:{candidate_sha}",
+                "episode_id": ep_id,
+                "purged_stale": purged_files,
+            }))
+            return 4
         shutil.copy2(prerender, master_mp4)
         copied_prerender = True
-        # Copy collision report & extract hook thumbnail if missing
+        mp4_sha = candidate_sha
+        manifest["mp4_sha256"] = mp4_sha
+        manifest["rendered"] = True
+        manifest["rendered_at"] = _utc_now()
+        _atomic_write_json(BUILD_DIR / "render_manifest.json", manifest)
+
         ep_col = ROOT / "out" / "collision_report_v2_1.json"
         if ep_col.is_file():
-            shutil.copy2(ep_col, BUILD_DIR / "collision_report.json")
+            col_obj = json.loads(ep_col.read_text(encoding="utf-8"))
+            col_obj["episode_id"] = ep_id
+            col_obj["engine"] = spec["engine"]
+            col_obj["mp4_sha256"] = mp4_sha
+            _atomic_write_json(BUILD_DIR / "collision_report.json", col_obj)
         ep_met = ROOT / "out" / "render_metrics_v2_1.json"
         if ep_met.is_file():
-            shutil.copy2(ep_met, BUILD_DIR / "render_metrics.json")
+            met_obj = json.loads(ep_met.read_text(encoding="utf-8"))
+            met_obj["episode_id"] = ep_id
+            met_obj["engine"] = spec["engine"]
+            met_obj["mp4_sha256"] = mp4_sha
+            _atomic_write_json(BUILD_DIR / "render_metrics.json", met_obj)
         thumb = BUILD_DIR / "short_hook_thumbnail.jpg"
-        if not thumb.exists():
-            ffmpeg_bin = shutil.which("ffmpeg") or "ffmpeg"
-            subprocess.run(
-                [ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error", "-ss", "1.84", "-i", str(master_mp4), "-frames:v", "1", "-q:v", "2", str(thumb)],
-                check=False,
-            )
+        ffmpeg_bin = shutil.which("ffmpeg") or "ffmpeg"
+        subprocess.run(
+            [ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error", "-ss", "1.84", "-i", str(master_mp4), "-frames:v", "1", "-q:v", "2", str(thumb)],
+            check=False,
+        )
 
     print(json.dumps({
         "ok": True,
@@ -555,7 +684,10 @@ def cmd_prepare_build(episode_id: str = "", ensure_min_n: int = 2, no_autogen: b
         "engine": spec["engine"],
         "spec_path": str(spec_path),
         "build_dir": str(BUILD_DIR),
+        "prior_episode_id": prior_ep_id,
+        "purged_stale": purged_files,
         "prerendered_reused": copied_prerender,
+        "mp4_sha256": mp4_sha,
         "unused_remaining_after_post": max(0, len(avail) - 1),
     }))
     return 0
@@ -570,31 +702,48 @@ def cmd_is_used(episode_id: str) -> int:
     return 0
 
 
-def cmd_mark_used(episode_id: str, receipt_path: str = "", title: str = "") -> int:
+def cmd_verify_build(build_dir: str = "") -> int:
+    bdir = Path(build_dir) if build_dir else BUILD_DIR
+    ok, reason, info = verify_build_matches_active(bdir)
+    print(json.dumps({"ok": ok, "reason": reason, **info}))
+    return 0 if ok else 2
+
+
+def cmd_mark_used(episode_id: str, receipt_path: str = "", title: str = "", mp4_path: str = "") -> int:
     used_log = load_used_log()
     used_ids = get_used_ids(used_log)
     if episode_id in used_ids:
         print(json.dumps({"ok": False, "error": f"already_marked_used:{episode_id}"}))
         return 4
+    resolved_mp4 = Path(mp4_path) if mp4_path else (BUILD_DIR / "final_short_master_9x16.mp4")
+    mp4_sha = ""
+    if resolved_mp4.is_file():
+        mp4_sha = sha256_file(resolved_mp4)
+        if mp4_sha in get_used_video_sha256s(used_log):
+            print(json.dumps({"ok": False, "error": f"duplicate_video_sha256:{mp4_sha}"}))
+            return 4
     receipts: list[dict[str, Any]] = []
     if receipt_path and Path(receipt_path).is_file():
         rdata = json.loads(Path(receipt_path).read_text(encoding="utf-8"))
-        receipts = rdata.get("receipts", []) if isinstance(rdata, dict) else []
+        receipts = rdata.get("verified_receipts", rdata.get("receipts", [])) if isinstance(rdata, dict) else []
     q = load_queue()
     ep = next((x for x in q.get("episodes", []) if x.get("episode_id") == episode_id), None)
     if ep:
         ep["status"] = "posted"
         ep["posted_at"] = _utc_now()
+        if mp4_sha:
+            ep["mp4_sha256"] = mp4_sha
         _atomic_write_json(QUEUE_PATH, q)
     used_log.setdefault("used", []).append({
         "episode_id": episode_id,
         "title": title or (ep.get("title", "") if ep else ""),
         "posted_at_utc": _utc_now(),
         "receipts": receipts,
+        "mp4_sha256": mp4_sha,
         "sha256_id": hashlib.sha256(episode_id.encode("utf-8")).hexdigest()[:16],
     })
     _atomic_write_json(USED_PATH, used_log)
-    print(json.dumps({"ok": True, "episode_id": episode_id, "used_count": len(used_log["used"])}))
+    print(json.dumps({"ok": True, "episode_id": episode_id, "mp4_sha256": mp4_sha, "used_count": len(used_log["used"])}))
     return 0
 
 
@@ -627,10 +776,15 @@ def main(argv: list[str] | None = None) -> int:
     p_prep.add_argument("--no-autogen", action="store_true")
     p_chk = sub.add_parser("is-used")
     p_chk.add_argument("--episode-id", required=True)
+    p_ver = sub.add_parser("verify-build")
+    p_ver.add_argument("--build-dir", default="")
+    p_purge = sub.add_parser("purge-build")
+    p_purge.add_argument("--build-dir", default="")
     p_mk = sub.add_parser("mark-used")
     p_mk.add_argument("--episode-id", required=True)
     p_mk.add_argument("--receipt", default="")
     p_mk.add_argument("--title", default="")
+    p_mk.add_argument("--mp4", default="")
 
     args = ap.parse_args(argv)
     if args.cmd == "seed":
@@ -643,10 +797,16 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_ensure_min(args.min, allow_generate=not args.no_autogen)
     if args.cmd == "prepare-build":
         return cmd_prepare_build(args.episode_id, ensure_min_n=args.ensure_min, no_autogen=args.no_autogen)
+    if args.cmd == "verify-build":
+        return cmd_verify_build(args.build_dir)
+    if args.cmd == "purge-build":
+        removed = purge_stale_build_artifacts(Path(args.build_dir) if args.build_dir else BUILD_DIR)
+        print(json.dumps({"ok": True, "purged": removed}))
+        return 0
     if args.cmd == "is-used":
         return cmd_is_used(args.episode_id)
     if args.cmd == "mark-used":
-        return cmd_mark_used(args.episode_id, receipt_path=args.receipt, title=args.title)
+        return cmd_mark_used(args.episode_id, receipt_path=args.receipt, title=args.title, mp4_path=args.mp4)
     return 1
 
 

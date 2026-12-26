@@ -13,11 +13,13 @@ Produces:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import subprocess
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
@@ -199,9 +201,27 @@ def measure_audio_stats(mp4_path: Path) -> dict:
     }
 
 
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest().lower()
+
+
+def _extract_hook_thumb(mp4_path: Path, thumb_path: Path, seek_s: float = 1.84) -> bool:
+    res = run_cmd(
+        [FFMPEG, "-y", "-hide_banner", "-loglevel", "error", "-ss", f"{seek_s:.2f}", "-i", str(mp4_path), "-frames:v", "1", "-q:v", "2", str(thumb_path)],
+        check=False,
+    )
+    return res.returncode == 0 and thumb_path.is_file()
+
+
 def render_episode(html_path: Path, spec_path: Path, out_dir: Path, final_name: str, audit_only: bool = False) -> int:
     spec, beats, wav_path = load_spec_and_beats(spec_path)
     meta = spec["meta"]
+    episode_id = str(meta.get("id", "")).strip()
+    engine_name = str(spec.get("engine", "")).strip()
     w, h, fps, dur = int(meta["width"]), int(meta["height"]), int(meta["fps"]), float(meta["duration_s"])
     total_frames = int(round(fps * dur))
 
@@ -211,9 +231,13 @@ def render_episode(html_path: Path, spec_path: Path, out_dir: Path, final_name: 
     video_only = out_dir / "video_only_v2_1.mp4"
     final_mp4 = out_dir / final_name
     collision_path = out_dir / "collision_report_v2_1.json"
+    collision_std_path = out_dir / "collision_report.json"
     contact_path = out_dir / "contact_sheet_v2_1.png"
     safezone_path = out_dir / "safezone_check_v2_1.png"
     metrics_path = out_dir / "render_metrics_v2_1.json"
+    metrics_std_path = out_dir / "render_metrics.json"
+    manifest_path = out_dir / "render_manifest.json"
+    thumb_path = out_dir / "short_hook_thumbnail.jpg"
 
     t0 = time.perf_counter()
     with sync_playwright() as p:
@@ -231,7 +255,10 @@ def render_episode(html_path: Path, spec_path: Path, out_dir: Path, final_name: 
             print(f"[physics] engine={spec.get('engine')} params={phys}")
 
         collision = audit_collisions(page, spec, step_s=0.25)
+        collision["episode_id"] = episode_id
+        collision["engine"] = engine_name
         collision_path.write_text(json.dumps(collision, indent=2), encoding="utf-8")
+        collision_std_path.write_text(json.dumps(collision, indent=2), encoding="utf-8")
         print(f"[audit] {collision['samples_checked']} samples | overlaps={collision['overlap_count']} | safezone_violations={collision['safezone_violation_count']}")
 
         frame_items = []
@@ -302,8 +329,21 @@ def render_episode(html_path: Path, spec_path: Path, out_dir: Path, final_name: 
     v_s = next(s for s in probe["streams"] if s["codec_type"] == "video")
     a_s = next((s for s in probe["streams"] if s["codec_type"] == "audio"), None)
     astats = measure_audio_stats(final_mp4) if a_s else {}
+    mp4_sha256 = sha256_file(final_mp4)
+    rendered_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    hook_seek = float((spec.get("events") or {}).get("hook_snip", 1.84))
+    _extract_hook_thumb(final_mp4, thumb_path, seek_s=min(max(hook_seek, 0.5), max(0.5, dur - 1.0)))
+
+    collision["mp4_sha256"] = mp4_sha256
+    collision["rendered_at"] = rendered_at
+    collision_path.write_text(json.dumps(collision, indent=2), encoding="utf-8")
+    collision_std_path.write_text(json.dumps(collision, indent=2), encoding="utf-8")
 
     metrics = {
+        "episode_id": episode_id,
+        "engine": engine_name,
+        "mp4_sha256": mp4_sha256,
+        "rendered_at": rendered_at,
         "version": meta.get("version", "v2.1"),
         "final_mp4": str(final_mp4),
         "video_only_mp4": str(video_only),
@@ -333,7 +373,25 @@ def render_episode(html_path: Path, spec_path: Path, out_dir: Path, final_name: 
         "render_elapsed_s": round(time.perf_counter() - t0, 2),
     }
     metrics_path.write_text(json.dumps(metrics, indent=2), encoding="utf-8")
-    print(f"[done v2] {final_mp4} ({metrics['size_mb']} MB, {metrics['duration_s']}s) | "
+    metrics_std_path.write_text(json.dumps(metrics, indent=2), encoding="utf-8")
+
+    manifest_obj = {}
+    if manifest_path.is_file():
+        try:
+            manifest_obj = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except Exception:
+            manifest_obj = {}
+    manifest_obj.update({
+        "episode_id": episode_id,
+        "engine": engine_name,
+        "short_only": True,
+        "duration_s": round(float(probe["format"]["duration"]), 4),
+        "mp4_sha256": mp4_sha256,
+        "rendered": True,
+        "rendered_at": rendered_at,
+    })
+    manifest_path.write_text(json.dumps(manifest_obj, indent=2), encoding="utf-8")
+    print(f"[done v2] {final_mp4} ({metrics['size_mb']} MB, {metrics['duration_s']}s, sha256={mp4_sha256[:12]}...) | "
           f"LUFS={astats.get('integrated_lufs')} TP={astats.get('true_peak_dbtp')} corr={astats.get('post_aac_lr_correlation')} | overlaps={collision['overlap_count']}")
     return 0
 
